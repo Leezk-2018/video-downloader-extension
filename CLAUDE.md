@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目概述
 
-这是一个 Chrome 浏览器扩展（Manifest V3），用于从 YouTube、YouTube Shorts 和小红书下载视频/图片。
+这是一个 Chrome 浏览器扩展（Manifest V3），用于从 YouTube、小红书、Bilibili 和抖音下载视频/图片，并支持导出 Bilibili 字幕（SRT / LRC）。
 
 ## 架构概览
 
@@ -31,6 +31,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ### 小红书媒体提取
 由于 content script 无法直接访问页面 MAIN world 的 `window.__INITIAL_STATE__`，提取逻辑放在 background.js 中通过 `world: 'MAIN'` 执行脚本。
+
+### Bilibili 字幕
+- 字幕列表来自 `/x/player/wbi/v2`，该接口**强制 WBI 签名**（`w_rid` + `wts`），缺签名返回 `-403`。
+- `crypto.subtle` 不提供 MD5，因此 background.js 内置 `md5()` 实现与 `WBI_MIXIN_TAB` 混淆表。
+- 签名密钥从 `/x/web-interface/nav` 的 `wbi_img.img_url` / `sub_url` 提取，缓存在 SW 内存 1 小时（SW 被回收后自动重建）。
+- `extractBiliIds()` 是独立的 ID 提取函数：`extractBiliMedia()` 在有合并流时只返回 `url`，拿不到 bvid/cid。
+- 字幕 JSON 托管在 `*.hdslb.com`，必须在 `host_permissions` 中声明，否则后台 fetch 会被拦截。
+- 时间戳：SRT 用 `HH:MM:SS,mmm`，LRC 用 `[mm:ss.xx]`，输出带 UTF-8 BOM 以兼容播放器。
+- 文件落盘走 content script 的 Blob + `<a download>`（Service Worker 无 `URL.createObjectURL`）。
 
 ### 浮动按钮
 - 位置存储在 `chrome.storage.local` (`floatBtnBottom`)

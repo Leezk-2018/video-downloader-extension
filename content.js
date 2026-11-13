@@ -13,6 +13,10 @@
   let selectedQuality = '1080';
   let selectedFormat  = 'mp4';
 
+  let biliSubtitles     = [];
+  let selectedSubLang   = null;
+  let selectedSubFormat = 'srt';
+
   const DOWNLOAD_BTN_HTML = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> 立即下载`;
 
   // ── 判断当前 URL 是否支持 ───────────────────────────────────────
@@ -214,6 +218,16 @@
               <div class="controls" style="padding: 12px;">
                 <div id="bili-progress-wrap" class="progress-container" style="margin-bottom: 12px;"><div class="progress-bar"><div id="bili-progress-fill" class="progress-fill"></div></div><p id="bili-progress-label" class="progress-text">准备就绪</p></div>
                 <button id="bili-download-btn" class="main-btn" style="margin-top:0; width:100%; font-size:12px; padding:12px 0;">${DOWNLOAD_BTN_HTML} (合并版)</button><p id="bili-error-msg" class="error-text"></p>
+                <div id="bili-sub-area" style="display: none; margin-top: 14px; padding-top: 12px; border-top: 0.5px solid #E5E5EA;">
+                  <label class="control-label" style="margin-top: 0;">视频字幕</label>
+                  <div id="bili-sub-langs" class="sub-lang-list"></div>
+                  <div class="segmented-control" id="bili-sub-formats" style="margin-top: 8px;">
+                    <button class="format-btn selected" data-subformat="srt">SRT（带时间轴）</button>
+                    <button class="format-btn" data-subformat="lrc">LRC</button>
+                  </div>
+                  <button id="bili-sub-btn" class="main-btn" style="margin-top: 8px; width: 100%; font-size: 11px; padding: 9px 0; background: #00A1D6;">下载字幕</button>
+                </div>
+                <p id="bili-sub-hint" class="hint-text" style="margin-top: 10px;">正在读取字幕...</p>
               </div>
             </div>
           </section>
@@ -234,14 +248,16 @@
     `;
     shadowRoot.appendChild(wrap);
     shadowRoot.getElementById('panel-close').onclick = () => togglePanel();
-    shadowRoot.querySelectorAll('.format-btn').forEach(btn => btn.onclick = () => selectFormat(btn));
-    shadowRoot.querySelectorAll('.quality-btn').forEach(btn => btn.onclick = () => selectQuality(btn));
+    shadowRoot.querySelectorAll('#state-youtube .format-btn').forEach(btn => btn.onclick = () => selectFormat(btn));
+    shadowRoot.querySelectorAll('#state-youtube .quality-btn').forEach(btn => btn.onclick = () => selectQuality(btn));
+    shadowRoot.querySelectorAll('#bili-sub-formats .format-btn').forEach(btn => btn.onclick = () => selectSubFormat(btn));
     shadowRoot.getElementById('yt-download-btn').onclick = startYouTubeDownload;
     shadowRoot.getElementById('xhs-hd-btn').onclick = () => startXhsDownload('hd');
     shadowRoot.getElementById('xhs-nowm-btn').onclick = () => startXhsDownload('nowm');
     shadowRoot.getElementById('xhs-all-btn').onclick = () => startXhsDownload('all');
     shadowRoot.getElementById('xhs-download-btn').onclick = () => startXhsDownload('images');
     if (shadowRoot.getElementById('bili-download-btn')) shadowRoot.getElementById('bili-download-btn').onclick = startBilibiliDownload;
+    if (shadowRoot.getElementById('bili-sub-btn')) shadowRoot.getElementById('bili-sub-btn').onclick = startBiliSubtitleDownload;
     if (shadowRoot.getElementById('dy-download-btn')) shadowRoot.getElementById('dy-download-btn').onclick = startDouyinDownload;
   }
 
@@ -307,6 +323,7 @@
     const img = shadowRoot.getElementById('bili-thumb'), thumbUrl = document.querySelector('meta[property="og:image"]')?.getAttribute('content') || '';
     if (thumbUrl) { img.src = thumbUrl.startsWith('//') ? 'https:' + thumbUrl : thumbUrl; img.style.display = 'block'; }
     switchState('state-bilibili');
+    loadBiliSubtitles();
   }
 
   async function initDouyinUI(retryCount = 0) {
@@ -350,7 +367,7 @@
   }
 
   function selectFormat(btn) {
-    shadowRoot.querySelectorAll('.format-btn').forEach(b => b.classList.remove('selected'));
+    shadowRoot.querySelectorAll('#state-youtube .format-btn').forEach(b => b.classList.remove('selected'));
     btn.classList.add('selected'); selectedFormat = btn.dataset.format;
     const show = selectedFormat !== 'mp3';
     shadowRoot.getElementById('quality-grid').style.display = show ? 'grid' : 'none';
@@ -402,6 +419,100 @@
       URL.revokeObjectURL(blobUrl);
       syncTaskUI({ active: false, platform: 'bilibili', progress: 100, text: '✅ 下载成功' });
     } catch (e) { syncTaskUI({ active: false, platform: 'bilibili', error: e.message }); }
+  }
+
+  // ── Bilibili 字幕 ───────────────────────────────────────────────
+  function setSubHint(text, tone = 'info') {
+    const hint = shadowRoot.getElementById('bili-sub-hint');
+    if (!hint) return;
+    hint.textContent = text;
+    hint.classList.toggle('hint-neutral', tone === 'info');
+  }
+
+  async function loadBiliSubtitles() {
+    const area = shadowRoot.getElementById('bili-sub-area');
+    const listEl = shadowRoot.getElementById('bili-sub-langs');
+    if (!area || !listEl) return;
+
+    biliSubtitles = [];
+    selectedSubLang = null;
+    area.style.display = 'none';
+    listEl.innerHTML = '';
+    setSubHint('正在读取字幕...');
+
+    try {
+      const res = await chrome.runtime.sendMessage({ type: 'EXEC_BILI_SUBTITLES' });
+      if (!res?.ok) throw new Error(res?.error || '字幕读取失败');
+
+      biliSubtitles = res.data?.subtitles || [];
+      if (!biliSubtitles.length) {
+        setSubHint('该视频暂无字幕（B 站字幕需登录后才可见）', 'warn');
+        return;
+      }
+
+      biliSubtitles.forEach((sub, i) => {
+        const btn = document.createElement('button');
+        btn.className = 'sub-lang-btn' + (i === 0 ? ' selected' : '');
+        btn.textContent = sub.ai ? `${sub.label} · AI` : sub.label;
+        btn.onclick = () => {
+          listEl.querySelectorAll('.sub-lang-btn').forEach(b => b.classList.remove('selected'));
+          btn.classList.add('selected');
+          selectedSubLang = sub;
+        };
+        listEl.appendChild(btn);
+      });
+
+      selectedSubLang = biliSubtitles[0];
+      area.style.display = 'block';
+      setSubHint(`共 ${biliSubtitles.length} 条字幕轨，导出格式自带时间轴`);
+    } catch (e) {
+      setSubHint(`⚠️ ${e.message}`, 'warn');
+    }
+  }
+
+  function selectSubFormat(btn) {
+    shadowRoot.querySelectorAll('#bili-sub-formats .format-btn').forEach(b => b.classList.remove('selected'));
+    btn.classList.add('selected');
+    selectedSubFormat = btn.dataset.subformat;
+  }
+
+  async function startBiliSubtitleDownload() {
+    const btn = shadowRoot.getElementById('bili-sub-btn');
+    if (!selectedSubLang) { setSubHint('⚠️ 请先选择字幕语言', 'warn'); return; }
+
+    const origin = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '正在导出...';
+
+    try {
+      const res = await chrome.runtime.sendMessage({
+        type: 'EXEC_BILI_SUBTITLE_TEXT',
+        url: selectedSubLang.url,
+        lang: selectedSubLang.label,
+        format: selectedSubFormat,
+        title: document.title.replace(/[_\-|]\s*哔哩哔哩.*$/, '').trim(),
+      });
+      if (!res?.ok) throw new Error(res?.error || '字幕导出失败');
+
+      saveTextFile(res.data.text, res.data.filename);
+      setSubHint(`✅ 已导出 ${res.data.count} 条字幕：${res.data.filename}`);
+    } catch (e) {
+      setSubHint(`❌ ${e.message}`, 'warn');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = origin;
+    }
+  }
+
+  function saveTextFile(text, filename) {
+    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    // 立即 revoke 可能截断下载，延迟释放
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
   }
 
   function syncTaskUI(task) {

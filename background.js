@@ -63,6 +63,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   } else if (message.type === 'EXEC_BILI_EXTRACT') {
     handleBiliExtract(sender.tab.id).then(sendResponse);
     return true;
+  } else if (message.type === 'EXEC_BILI_SUBTITLES') {
+    handleBiliSubtitleList(sender.tab.id)
+      .then(data => sendResponse({ ok: true, data }))
+      .catch(err => sendResponse({ ok: false, error: err.message }));
+    return true;
+  } else if (message.type === 'EXEC_BILI_SUBTITLE_TEXT') {
+    handleBiliSubtitleText(message)
+      .then(data => sendResponse({ ok: true, data }))
+      .catch(err => sendResponse({ ok: false, error: err.message }));
+    return true;
   } else if (message.type === 'EXEC_DOUYIN_EXTRACT') {
     handleDouyinExtract(sender.tab.id).then(sendResponse);
     return true;
@@ -306,6 +316,199 @@ function extractBiliMedia() {
   } catch(e) {
     return null;
   }
+}
+
+// ── Bilibili 字幕 ────────────────────────────────────────────────
+// /x/player/wbi/v2 强制 WBI 签名（w_rid + wts），否则返回 -403
+const WBI_MIXIN_TAB = [
+  46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
+  33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40,
+  61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11,
+  36, 20, 34, 44, 52
+];
+
+// WBI 需要 MD5，而 crypto.subtle 不提供 MD5，故自带实现
+function md5(str) {
+  const rotl = (x, c) => (x << c) | (x >>> (32 - c));
+  const S = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21
+  ];
+  const K = [];
+  for (let i = 0; i < 64; i++) K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296);
+
+  const bytes = new TextEncoder().encode(str);
+  const bitLen = bytes.length * 8;
+  const padded = new Uint8Array((((bytes.length + 8) >> 6) + 1) * 64);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+  const dv = new DataView(padded.buffer);
+  dv.setUint32(padded.length - 8, bitLen >>> 0, true);
+  dv.setUint32(padded.length - 4, Math.floor(bitLen / 4294967296), true);
+
+  let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
+  const M = new Uint32Array(16);
+
+  for (let off = 0; off < padded.length; off += 64) {
+    for (let i = 0; i < 16; i++) M[i] = dv.getUint32(off + i * 4, true);
+    let A = a0, B = b0, C = c0, D = d0;
+    for (let i = 0; i < 64; i++) {
+      let F, g;
+      if (i < 16)      { F = (B & C) | (~B & D); g = i; }
+      else if (i < 32) { F = (D & B) | (~D & C); g = (5 * i + 1) % 16; }
+      else if (i < 48) { F = B ^ C ^ D;          g = (3 * i + 5) % 16; }
+      else             { F = C ^ (B | ~D);       g = (7 * i) % 16; }
+      F = (F + A + K[i] + M[g]) >>> 0;
+      A = D; D = C; C = B;
+      B = (B + rotl(F, S[i])) >>> 0;
+    }
+    a0 = (a0 + A) >>> 0; b0 = (b0 + B) >>> 0; c0 = (c0 + C) >>> 0; d0 = (d0 + D) >>> 0;
+  }
+
+  const hex = n => [0, 8, 16, 24].map(s => ((n >>> s) & 0xff).toString(16).padStart(2, '0')).join('');
+  return hex(a0) + hex(b0) + hex(c0) + hex(d0);
+}
+
+let wbiKeyCache = { imgKey: '', subKey: '', expire: 0 };
+
+async function getWbiKeys() {
+  if (wbiKeyCache.expire > Date.now()) return wbiKeyCache;
+  const resp = await fetch('https://api.bilibili.com/x/web-interface/nav', {
+    headers: { Referer: 'https://www.bilibili.com/' },
+  });
+  const data = await resp.json();
+  const imgUrl = data?.data?.wbi_img?.img_url;
+  const subUrl = data?.data?.wbi_img?.sub_url;
+  if (!imgUrl || !subUrl) throw new Error('获取签名密钥失败');
+  wbiKeyCache = {
+    imgKey: imgUrl.split('/').pop().split('.')[0],
+    subKey: subUrl.split('/').pop().split('.')[0],
+    expire: Date.now() + 3600 * 1000,
+  };
+  return wbiKeyCache;
+}
+
+async function signWbi(params) {
+  const { imgKey, subKey } = await getWbiKeys();
+  const origin = imgKey + subKey;
+  const mixinKey = WBI_MIXIN_TAB.map(n => origin[n]).join('').slice(0, 32);
+  const all = { ...params, wts: Math.round(Date.now() / 1000) };
+  const query = Object.keys(all)
+    .sort()
+    .map(k => `${encodeURIComponent(k)}=${encodeURIComponent(String(all[k]).replace(/[!'()*]/g, ''))}`)
+    .join('&');
+  return `${query}&w_rid=${md5(query + mixinKey)}`;
+}
+
+// 只取 bvid / cid，供字幕接口使用（extractBiliMedia 在有合并流时不返回 ID）
+function extractBiliIds() {
+  try {
+    const state = window.__INITIAL_STATE__ || {};
+    const page = Number(new URL(location.href).searchParams.get('p') || 1);
+    const pages = state?.videoData?.pages;
+    const bvid = state?.bvid
+      || state?.videoData?.bvid
+      || (location.pathname.match(/(BV[0-9A-Za-z]+)/) || [])[1];
+    const cid = window.__playinfo__?.data?.cid
+      || window.cid
+      || (Array.isArray(pages) && pages[page - 1]?.cid)
+      || state?.videoData?.cid
+      || state?.cid;
+    return { bvid, cid };
+  } catch (e) {
+    return null;
+  }
+}
+
+async function handleBiliSubtitleList(tabId) {
+  const [res] = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: extractBiliIds,
+    world: 'MAIN',
+  });
+  const ids = res?.result;
+  if (!ids?.bvid || !ids?.cid) throw new Error('无法定位视频 ID，请刷新页面重试');
+
+  const query = await signWbi({ bvid: ids.bvid, cid: ids.cid });
+  const resp = await fetch(`https://api.bilibili.com/x/player/wbi/v2?${query}`, {
+    headers: { Referer: 'https://www.bilibili.com/' },
+  });
+  const data = await resp.json();
+  if (data.code !== 0) throw new Error(data.message || `字幕列表获取失败 (${data.code})`);
+
+  const raw = data?.data?.subtitle?.subtitles || [];
+  const subtitles = raw
+    .filter(item => item && item.subtitle_url)
+    .map(item => ({
+      lan: item.lan,
+      label: item.lan_doc || item.lan || '未知',
+      url: item.subtitle_url.startsWith('//') ? `https:${item.subtitle_url}` : item.subtitle_url,
+      ai: !!item.ai_type,
+    }));
+
+  return { bvid: ids.bvid, cid: ids.cid, subtitles };
+}
+
+const pad2 = (n, len = 2) => String(n).padStart(len, '0');
+
+// SRT 时间戳：HH:MM:SS,mmm
+function fmtSrtTime(sec) {
+  const ms = Math.max(0, Math.round(Number(sec) * 1000) || 0);
+  return `${pad2(Math.floor(ms / 3600000))}:${pad2(Math.floor(ms % 3600000 / 60000))}:${pad2(Math.floor(ms % 60000 / 1000))},${pad2(ms % 1000, 3)}`;
+}
+
+// LRC 时间戳：[mm:ss.xx]
+function fmtLrcTime(sec) {
+  const cs = Math.max(0, Math.round(Number(sec) * 100) || 0);
+  return `[${pad2(Math.floor(cs / 6000))}:${pad2(Math.floor(cs % 6000 / 100))}.${pad2(cs % 100)}]`;
+}
+
+function normalizeLines(body) {
+  return body
+    .map(item => ({
+      from: Number(item?.from) || 0,
+      to: Number(item?.to) || 0,
+      content: String(item?.content ?? '').replace(/\r?\n/g, ' ').trim(),
+    }))
+    .filter(item => item.content);
+}
+
+function bodyToSrt(body) {
+  const blocks = normalizeLines(body).map((item, i) =>
+    `${i + 1}\n${fmtSrtTime(item.from)} --> ${fmtSrtTime(item.to)}\n${item.content}`
+  );
+  return '\uFEFF' + blocks.join('\n\n') + '\n';
+}
+
+function bodyToLrc(body) {
+  const lines = normalizeLines(body).map(item => `${fmtLrcTime(item.from)}${item.content}`);
+  return '\uFEFF' + lines.join('\n') + '\n';
+}
+
+function safeFileName(name) {
+  return String(name || '')
+    .replace(/[\\/:*?"<>|\r\n\t]/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80);
+}
+
+async function handleBiliSubtitleText({ url, lang, format, title }) {
+  if (!url) throw new Error('缺少字幕地址');
+  const resp = await fetch(url, { headers: { Referer: 'https://www.bilibili.com/' } });
+  if (!resp.ok) throw new Error(`字幕文件获取失败 (${resp.status})`);
+  const data = await resp.json();
+
+  const body = Array.isArray(data?.body) ? data.body : [];
+  if (!body.length) throw new Error('字幕内容为空');
+
+  const fmt = format === 'lrc' ? 'lrc' : 'srt';
+  const text = fmt === 'lrc' ? bodyToLrc(body) : bodyToSrt(body);
+  const base = safeFileName(`${title || 'bilibili'}_${lang || ''}`) || 'bilibili_subtitle';
+
+  return { text, filename: `${base}.${fmt}`, count: body.length };
 }
 
 // ── Douyin 下载核心逻辑 ──────────────────────────────────────────

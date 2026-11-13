@@ -2,7 +2,14 @@
 
 > 一款专为极客设计的 Chrome 浏览器插件。支持 YouTube、YouTube Shorts、小红书、Bilibili 及抖音 (Douyin) 视频一键下载。采用 Apple 设计语言，极致简洁，无水印，无广告。
 
-![版本](https://img.shields.io/badge/版本-v3.0.0-blue) ![平台](https://img.shields.io/badge/平台-Chrome-blue) ![协议](https://img.shields.io/badge/协议-MIT-green)
+![版本](https://img.shields.io/badge/版本-v3.1.0-blue) ![平台](https://img.shields.io/badge/平台-Chrome-blue) ![协议](https://img.shields.io/badge/协议-MIT-green)
+
+---
+
+## ✨ v3.1.0 更新
+
+- 🗒️ **Bilibili 字幕导出**：自动识别视频的字幕轨（含 AI 字幕），支持导出 **SRT**（`HH:MM:SS,mmm`）与 **LRC**（`[mm:ss.xx]`），**完整保留时间轴**，可直接导入剪辑软件或播放器。
+- 🔐 **WBI 签名内置**：字幕接口强制签名校验，插件内置 MD5 与混淆表实现，无需任何外部依赖。
 
 ---
 
@@ -28,6 +35,7 @@
 | **小红书** | 视频笔记 | **无水印** 原始码流，支持 108/115/114 优先级识别 |
 | **小红书** | 图文笔记 | 一键批量下载所有高清原图（ID 级去重） |
 | **Bilibili** | 视频播放页 | **Blob 直连** 绕过防盗链，支持 MP4 合并版下载 |
+| **Bilibili** | CC / AI 字幕 | 导出 **SRT / LRC**，完整保留时间轴 |
 
 ---
 
@@ -46,6 +54,7 @@
 - **YouTube**：通过集成 [loader.to](https://loader.to) 的高性能转换引擎，实现云端解析与多画质分发。
 - **小红书**：利用 Chrome Scripting 注入 `MAIN` 环境读取 `window.__INITIAL_STATE__`，配合权重系统筛选最高清资源。
 - **Bilibili**：采用 **Content Script + Fetch Streams API**。直接在 B 站页面上下文发起请求，利用浏览器原生凭证（Cookie/Referer）绕过 CDN 严格防盗链，并通过 Blob 块合并实现前端下载。
+- **Bilibili 字幕**：调用 `/x/player/wbi/v2` 获取字幕轨列表，该接口强制 **WBI 签名**（`w_rid` + `wts`），插件内置 MD5 与混淆表实现签名；字幕 JSON 解析后按 `from` / `to` 还原为 **SRT（`HH:MM:SS,mmm`）** 或 **LRC（`[mm:ss.xx]`）**，完整保留时间轴。
 - **样式隔离**：采用 **Shadow DOM** 封装下载面板，确保与宿主页面样式 100% 隔离，不穿透、不乱序。
 
 ---
@@ -57,6 +66,9 @@ A：悬浮球仅在 YouTube 播放页或小红书笔记详情页出现。若仍�
 
 **Q：下载的文件为什么是 WebP？**
 A：小红书为了极速加载默认使用 WebP。本插件已优化抓取逻辑，确保下载的是 CDN 中最高清的版本。
+
+**Q：为什么字幕列表是空的？**
+A：B 站字幕接口依赖登录态，未登录时只返回空列表；视频本身没有字幕（含 AI 字幕）时同样为空。AI 生成的字幕会在语言标签后标注 `· AI`。
 
 **Q：如何调整下载位置？**
 A：在页面右下角长按蓝色悬浮球，即可在垂直方向上下拖动到任意位置，系统会自动保存您的偏好。
