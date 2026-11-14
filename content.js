@@ -556,6 +556,10 @@
 
     try {
       const res = await chrome.runtime.sendMessage(payload);
+      // 后台把整条链路的诊断信息随响应带回，直接打到页面控制台
+      if (Array.isArray(res?.debug) && res.debug.length) {
+        console.log(`[PureDown/BG] 诊断日志（${res.debug.length} 条）\n` + res.debug.join('\n'));
+      }
       console.log(SUB_TAG, `[${prefix}] 导出响应:`, res && {
         ok: res.ok,
         error: res.error,

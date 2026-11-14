@@ -42,19 +42,36 @@ function triggerDownload(url, filename) {
 // 这样用户复制一段日志就能看全前后端
 const SUB_TAG = '[PureDown/Sub]';
 let subLogTabId = null;
+let subDebugBuffer = [];
+
+function safeStringify(value) {
+  try {
+    return typeof value === 'string' ? value : JSON.stringify(value);
+  } catch (e) {
+    return String(value);
+  }
+}
+
+function subPush(level, args) {
+  try {
+    subDebugBuffer.push(`${level === 'error' ? 'ERR' : 'LOG'} ${args.map(safeStringify).join(' ')}`);
+    if (subDebugBuffer.length > 300) subDebugBuffer.shift();
+  } catch (e) {}
+}
 
 function subForward(level, args) {
   if (!subLogTabId) return;
   try {
-    const text = args
-      .map(a => (typeof a === 'string' ? a : JSON.stringify(a)))
-      .join(' ');
-    chrome.tabs.sendMessage(subLogTabId, { type: 'SUB_LOG', level, text }).catch(() => {});
+    chrome.tabs.sendMessage(subLogTabId, {
+      type: 'SUB_LOG',
+      level,
+      text: args.map(safeStringify).join(' '),
+    }).catch(() => {});
   } catch (e) {}
 }
 
-const subLog = (...args) => { console.log(SUB_TAG, ...args); subForward('log', args); };
-const subErr = (...args) => { console.error(SUB_TAG, ...args); subForward('error', args); };
+const subLog = (...args) => { console.log(SUB_TAG, ...args); subPush('log', args); subForward('log', args); };
+const subErr = (...args) => { console.error(SUB_TAG, ...args); subPush('error', args); subForward('error', args); };
 
 function updateTask(data) {
   currentTask = { ...currentTask, ...data };
@@ -82,7 +99,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     subLogTabId = sender.tab?.id || null;
     handleYouTubeSubtitleText({ ...message, tabId: sender.tab?.id })
       .then(data => sendResponse({ ok: true, data }))
-      .catch(err => { subErr('导出字幕失败:', err && err.message); sendResponse({ ok: false, error: err.message }); });
+      .catch(err => {
+        subErr('导出字幕失败:', err && err.message);
+        sendResponse({ ok: false, error: err.message, debug: subDebugBuffer.slice() });
+      });
     return true;
   } else if (message.type === 'START_XHS_DOWNLOAD') {
     handleXhsDownload(message.urls, message.type_label);
@@ -690,6 +710,7 @@ function probeCaptionState() {
 }
 
 async function handleYouTubeSubtitleText({ url, lang, langCode, asr, format, title, tabId }) {
+  subDebugBuffer = [];
   subLog('开始导出字幕:', { lang, langCode, asr, format, title, tabId, urlLen: String(url || '').length });
   if (!url) throw new Error('缺少字幕地址');
 
@@ -847,7 +868,7 @@ async function handleYouTubeSubtitleText({ url, lang, langCode, asr, format, tit
   const base = safeFileName(`${title || 'youtube'}_${lang || ''}`) || 'youtube_subtitle';
 
   subLog('导出完成:', { filename: `${base}.${fmt}`, count: cues.length, textLen: text.length, source });
-  return { text, filename: `${base}.${fmt}`, count: cues.length };
+  return { text, filename: `${base}.${fmt}`, count: cues.length, debug: subDebugBuffer.slice() };
 }
 
 // ── 小红书下载核心逻辑 ─────────────────────────────────────────────
