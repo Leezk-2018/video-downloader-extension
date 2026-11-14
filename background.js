@@ -488,6 +488,84 @@ async function fetchTracksViaInnertube(videoId) {
   }
 }
 
+// web 客户端的字幕必须带 pot。页面播放器自己请求字幕时会带上，
+// 从 resource timing 里把它捞出来复用（必要时点一下 CC 按钮触发一次请求）
+// ⚠️ 会被序列化注入 MAIN world，只能引用自身作用域
+async function captureCaptionPot() {
+  const tag = '[PureDown/Sub][MAIN/pot]';
+
+  const pick = () => {
+    let entries = [];
+    try {
+      entries = performance.getEntriesByType('resource')
+        .filter(e => e.name && e.name.indexOf('/api/timedtext') !== -1);
+    } catch (e) {
+      return null;
+    }
+    for (let i = entries.length - 1; i >= 0; i--) {
+      try {
+        const u = new URL(entries[i].name);
+        const pot = u.searchParams.get('pot');
+        if (pot) return { pot, from: u.searchParams.get('lang') || '', total: entries.length };
+      } catch (e) {}
+    }
+    console.log(tag, 'timedtext 资源数 =', entries.length, '（均无 pot 参数）');
+    return null;
+  };
+
+  const hit = pick();
+  if (hit) {
+    console.log(tag, '已从资源记录取到 pot:', { len: hit.pot.length, lang: hit.from });
+    return { ...hit, source: 'perf' };
+  }
+
+  // 触发一次字幕请求：优先点 CC 按钮，Shorts 等没有按钮的场景改用播放器 API
+  let restore = null;
+  const btn = document.querySelector('.ytp-subtitles-button');
+
+  if (btn) {
+    const wasOff = btn.getAttribute('aria-pressed') === 'false';
+    if (wasOff) {
+      btn.click();
+      restore = () => { try { btn.click(); } catch (e) {} };
+    }
+    console.log(tag, '点击 CC 触发字幕请求, wasOff =', wasOff);
+  } else {
+    const player = [document.getElementById('movie_player'), document.getElementById('shorts-player')]
+      .find(p => p && typeof p.setOption === 'function');
+    if (!player) {
+      console.log(tag, '既无 CC 按钮也无播放器 API，无法触发');
+      return { error: 'no-trigger' };
+    }
+    try {
+      const list = typeof player.getOption === 'function' ? player.getOption('captions', 'tracklist') : null;
+      const track = Array.isArray(list) && list.length ? list[0] : null;
+      if (!track) {
+        console.log(tag, '播放器未提供字幕轨列表');
+        return { error: 'no-track' };
+      }
+      player.setOption('captions', 'track', track);
+      restore = () => { try { player.setOption('captions', 'track', {}); } catch (e) {} };
+      console.log(tag, '通过播放器 API 开启字幕轨:', track.languageCode || track.vssId || '');
+    } catch (e) {
+      console.log(tag, '播放器 API 开启字幕失败:', e && e.message);
+      return { error: 'player-api-failed:' + (e && e.message) };
+    }
+  }
+
+  for (let i = 0; i < 40; i++) {
+    await new Promise(r => setTimeout(r, 100));
+    const found = pick();
+    if (found) {
+      if (restore) restore();
+      return { ...found, source: 'trigger' };
+    }
+  }
+
+  if (restore) restore();
+  return { error: 'no-pot' };
+}
+
 async function handleYouTubeSubtitleText({ url, lang, langCode, asr, format, title, tabId }) {
   subLog('开始导出字幕:', { lang, format, title, tabId, urlLen: String(url || '').length });
   if (!url) throw new Error('缺少字幕地址');
@@ -499,6 +577,7 @@ async function handleYouTubeSubtitleText({ url, lang, langCode, asr, format, tit
 
   let raw = '';
   let source = 'service-worker';
+  let potNote = '未尝试';
 
   try {
     const resp = await fetch(finalUrl, { credentials: 'include' });
@@ -560,7 +639,56 @@ async function handleYouTubeSubtitleText({ url, lang, langCode, asr, format, tit
     }
   }
 
-  // 最后一道：web 客户端的字幕需要 pot，改用 iOS / TV 客户端重新取轨再下载
+  // 关键一步：从播放器自己的字幕请求里取 pot，拼到我们的 URL 上重试
+  if (!cues.length && tabId) {
+    subLog('尝试复用播放器自身的 pot 令牌');
+    try {
+      const [potRes] = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: captureCaptionPot,
+        world: 'MAIN',
+      });
+      const info = potRes?.result;
+      subLog('pot 获取结果:', info ? { source: info.source, error: info.error, potLen: (info.pot || '').length } : null);
+      potNote = info?.pot ? `pot 已获取(${info.source})` : `pot 获取失败(${info?.error || 'unknown'})`;
+
+      if (info?.pot) {
+        const withPot = new URL(finalUrl);
+        withPot.searchParams.set('c', 'WEB');
+        withPot.searchParams.set('potc', '1');
+        withPot.searchParams.set('pot', info.pot);
+
+        const [res] = await chrome.scripting.executeScript({
+          target: { tabId },
+          func: fetchTimedtextInPage,
+          args: [withPot.toString()],
+          world: 'MAIN',
+        });
+        const r = res?.result;
+        subLog('带 pot 的字幕响应:', {
+          status: r?.status,
+          ok: r?.ok,
+          length: r?.text?.length || 0,
+          head: (r?.text || '').slice(0, 200),
+        });
+
+        if (r?.text) {
+          const d = tryParseJson(r.text);
+          const c = d ? ytJsonToCues(d) : parseTranscriptXml(r.text);
+          if (c.length) {
+            raw = r.text;
+            data = d;
+            cues = c;
+            source = 'page-pot';
+          }
+        }
+      }
+    } catch (e) {
+      subErr('pot 方案失败:', e && e.message);
+    }
+  }
+
+  // 最后一道：换成非 web 客户端取轨（浏览器里常因 UA 受限被判定 LOGIN_REQUIRED）
   if (!cues.length && tabId) {
     const videoId = target.searchParams.get('v') || '';
     if (videoId) {
@@ -630,7 +758,7 @@ async function handleYouTubeSubtitleText({ url, lang, langCode, asr, format, tit
 
   if (!cues.length) {
     subErr('无可解析字幕内容，原始响应头部:', raw.slice(0, 300));
-    throw new Error(`字幕内容为空（web 与非 web 客户端均未返回数据，可能被风控拦截）`);
+    throw new Error(`字幕内容为空（${potNote}）`);
   }
 
   const fmt = format === 'lrc' ? 'lrc' : 'srt';

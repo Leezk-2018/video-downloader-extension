@@ -40,7 +40,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - json3 结构：`events[].tStartMs` / `dDurationMs` / `segs[].utf8`；自动字幕的滚动追加事件带 `aAppend: 1`，要合并进上一条而不是新起一条。
 - 字幕 CDN 是 `www.youtube.com/api/timedtext`，已被现有 `host_permissions` 覆盖，无需新增权限。
 - **POT 限制（重要）**：web 客户端的 timedtext 现在必须带 `pot` 令牌，否则返回 **200 + 空 body**（不是 403，容易被误判为解析失败）。页面 `getPlayerResponse()` 给的正是 web 客户端的 `baseUrl`，所以自动字幕经常取不到内容。
-- 兜底顺序：SW 直连 → 页面上下文（同源+Cookie）→ **innertube `player` 接口换 iOS/ANDROID/TV 客户端重新取轨**（这些客户端的字幕不需要 pot）→ 按 `langCode` + `asr` 匹配轨道后下载。
+- 兜底顺序：SW 直连 → 页面上下文（同源+Cookie）→ **复用播放器自身的 pot** → innertube 换客户端取轨。
+- **复用 pot 是主力方案**：播放器请求字幕时 URL 上带 `pot`，会留在 `performance.getEntriesByType('resource')` 里；取出来拼成 `&c=WEB&potc=1&pot=<token>` 附加到我们自己的 URL 即可（yt-dlp#13075 已验证）。没有记录时点一次 `.ytp-subtitles-button` 触发；Shorts 无此按钮，改用 `player.setOption('captions','track',track)` 触发。
+- innertube 换 iOS/ANDROID/TV 客户端在浏览器里**通常失败**：User-Agent 是受限头改不了，YouTube 会判定 `LOGIN_REQUIRED` / 400。仅作最后兜底，别指望它。
 - 解析同时兼容 json3 与 XML（srv1 `<text start dur>`、srv3 `<p t d>`），因为 `fmt` 不一定被接受。
 
 ### 字幕序列化（两平台共用）
