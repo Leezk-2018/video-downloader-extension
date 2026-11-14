@@ -63,6 +63,9 @@
         checkAndRenderFloatBtn();
       } else if (msg.type === 'STATUS_UPDATE') {
         if (panelVisible) syncTaskUI(msg.task);
+      } else if (msg.type === 'SUB_LOG') {
+        // 后台日志转发到页面控制台，方便一次性复制排查
+        (msg.level === 'error' ? console.error : console.log)('[PureDown/BG]', msg.text);
       }
     });
 

@@ -38,10 +38,23 @@ function triggerDownload(url, filename) {
 }
 
 // ── 字幕调试日志 ──────────────────────────────────────────────────
-// 便于用户把 Service Worker 控制台输出整段复制回来排查
+// 同时输出到 SW 控制台和页面控制台（转发给 content script），
+// 这样用户复制一段日志就能看全前后端
 const SUB_TAG = '[PureDown/Sub]';
-const subLog = (...args) => console.log(SUB_TAG, ...args);
-const subErr = (...args) => console.error(SUB_TAG, ...args);
+let subLogTabId = null;
+
+function subForward(level, args) {
+  if (!subLogTabId) return;
+  try {
+    const text = args
+      .map(a => (typeof a === 'string' ? a : JSON.stringify(a)))
+      .join(' ');
+    chrome.tabs.sendMessage(subLogTabId, { type: 'SUB_LOG', level, text }).catch(() => {});
+  } catch (e) {}
+}
+
+const subLog = (...args) => { console.log(SUB_TAG, ...args); subForward('log', args); };
+const subErr = (...args) => { console.error(SUB_TAG, ...args); subForward('error', args); };
 
 function updateTask(data) {
   currentTask = { ...currentTask, ...data };
@@ -59,12 +72,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     handleYouTubeDownload(message.videoId, message.formatCode);
     sendResponse({ ok: true });
   } else if (message.type === 'EXEC_YT_SUBTITLES') {
+    subLogTabId = sender.tab?.id || null;
     subLog('收到 EXEC_YT_SUBTITLES, tabId =', sender.tab?.id, 'url =', sender.tab?.url || sender.url || '');
     handleYouTubeSubtitleList(sender.tab?.id)
       .then(data => sendResponse({ ok: true, data }))
       .catch(err => { subErr('取字幕轨失败:', err && err.message); sendResponse({ ok: false, error: err.message }); });
     return true;
   } else if (message.type === 'EXEC_YT_SUBTITLE_TEXT') {
+    subLogTabId = sender.tab?.id || null;
     handleYouTubeSubtitleText({ ...message, tabId: sender.tab?.id })
       .then(data => sendResponse({ ok: true, data }))
       .catch(err => { subErr('导出字幕失败:', err && err.message); sendResponse({ ok: false, error: err.message }); });
@@ -458,7 +473,6 @@ async function captureCaptionPot() {
         if (pot) return { pot, from: u.searchParams.get('lang') || '', total: entries.length };
       } catch (e) {}
     }
-    console.log(tag, 'timedtext 资源数 =', entries.length, '（均无 pot 参数）');
     return null;
   };
 
@@ -512,6 +526,7 @@ async function captureCaptionPot() {
   }
 
   if (restore) restore();
+  console.log(tag, '轮询结束仍未取到 pot');
   return { error: 'no-pot' };
 }
 
@@ -631,9 +646,65 @@ async function grabCapturedCaption(options) {
   return { text: found.text, url: found.url, source: 'triggered' };
 }
 
+// 一次性把字幕相关的页面状态打出来，便于定位问题
+// ⚠️ 会被序列化注入 MAIN world，只能引用自身作用域
+function probeCaptionState() {
+  const out = { cache: [], tracklist: [], currentTrack: null, resources: [] };
+
+  try {
+    const cache = Array.isArray(window.__puredownCaptions) ? window.__puredownCaptions : [];
+    out.cache = cache.map(c => ({ url: String(c.url).slice(0, 160), len: c.text ? c.text.length : 0 }));
+  } catch (e) {
+    out.cacheError = String(e && e.message);
+  }
+
+  try {
+    const player = [document.getElementById('movie_player'), document.getElementById('shorts-player')]
+      .find(p => p && typeof p.getOption === 'function');
+    if (player) {
+      const list = player.getOption('captions', 'tracklist');
+      out.tracklist = (Array.isArray(list) ? list : []).map(t => ({
+        lang: t.languageCode || '',
+        kind: t.kind || '',
+        vssId: t.vssId || '',
+      }));
+      const cur = player.getOption('captions', 'track');
+      out.currentTrack = cur ? { lang: cur.languageCode || '', kind: cur.kind || '' } : null;
+    } else {
+      out.player = 'none';
+    }
+  } catch (e) {
+    out.playerError = String(e && e.message);
+  }
+
+  try {
+    out.resources = performance.getEntriesByType('resource')
+      .filter(e => /timedtext|caption|transcript|subtitle/i.test(e.name || ''))
+      .slice(-10)
+      .map(e => ({ url: String(e.name).slice(0, 200), size: e.transferSize || 0 }));
+  } catch (e) {
+    out.resError = String(e && e.message);
+  }
+
+  return out;
+}
+
 async function handleYouTubeSubtitleText({ url, lang, langCode, asr, format, title, tabId }) {
   subLog('开始导出字幕:', { lang, langCode, asr, format, title, tabId, urlLen: String(url || '').length });
   if (!url) throw new Error('缺少字幕地址');
+
+  if (tabId) {
+    try {
+      const [probe] = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: probeCaptionState,
+        world: 'MAIN',
+      });
+      subLog('字幕状态探针:', probe?.result);
+    } catch (e) {
+      subErr('状态探针失败:', e && e.message);
+    }
+  }
 
   const target = new URL(url);
   target.searchParams.set('fmt', 'json3');
