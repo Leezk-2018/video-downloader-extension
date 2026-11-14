@@ -769,7 +769,7 @@ async function handleYouTubeSubtitleText({ url, lang, langCode, asr, format, tit
       const [cap] = await chrome.scripting.executeScript({
         target: { tabId },
         func: grabCapturedCaption,
-        args: [{ langCode, asr: !!asr, trigger: true, timeoutMs: 5000 }],
+        args: [{ langCode, asr: !!asr, trigger: true, timeoutMs: 8000 }],
         world: 'MAIN',
       });
       const c = cap?.result;
@@ -847,6 +847,23 @@ async function handleYouTubeSubtitleText({ url, lang, langCode, asr, format, tit
       }
     } catch (e) {
       subErr('pot 方案失败:', e && e.message);
+    }
+  }
+
+  // ④ 最后一次读缓存：触发的字幕响应可能在上面几步执行期间才到达
+  if (!parsed.cues.length && tabId) {
+    try {
+      const [cap] = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: grabCapturedCaption,
+        args: [{ langCode, asr: !!asr, trigger: false }],
+        world: 'MAIN',
+      });
+      const c = cap?.result;
+      subLog('最后一次读取缓存:', c ? { source: c.source, error: c.error, length: c.text ? c.text.length : 0 } : null);
+      if (c?.text) take(c.text, 'captured-late');
+    } catch (e) {
+      subErr('最后一次读取缓存失败:', e && e.message);
     }
   }
 
