@@ -26,11 +26,23 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 2. **background.js** 处理逻辑：
    - YouTube: 调用 loader.to API 进行视频转换和下载
    - 小红书: 使用 `chrome.scripting.executeScript` 在 MAIN world 执行 `extractXhsMedia()` 提取 CDN 原始链接
+   - 字幕（YouTube / Bilibili）: 取轨后在 background 内转 SRT/LRC，再把文本回传给 content 落盘
 
 ## 关键实现细节
 
 ### 小红书媒体提取
 由于 content script 无法直接访问页面 MAIN world 的 `window.__INITIAL_STATE__`，提取逻辑放在 background.js 中通过 `world: 'MAIN'` 执行脚本。
+
+### YouTube 字幕
+- **YouTube 视频链路拿不到字幕**：视频走 loader.to 第三方转换，页面里没有可复用的视频数据，字幕必须单独取。
+- 字幕轨来自播放器响应 `#movie_player.getPlayerResponse().captions.playerCaptionsTracklistRenderer.captionTracks`；Shorts 页面的容器是 `#shorts-player`，所以 `extractYouTubeCaptions()` 按 `#movie_player → #shorts-player → ytInitialPlayerResponse` 依次回退。
+- `baseUrl` 已带签名参数，直接追加/覆盖 `fmt=json3` 即可拿到 JSON，不需要额外签名。
+- json3 结构：`events[].tStartMs` / `dDurationMs` / `segs[].utf8`；自动字幕的滚动追加事件带 `aAppend: 1`，要合并进上一条而不是新起一条。
+- 字幕 CDN 是 `www.youtube.com/api/timedtext`，已被现有 `host_permissions` 覆盖，无需新增权限。
+
+### 字幕序列化（两平台共用）
+- 统一转成 `{ from, to, content }` 再序列化：B 站走 `biliBodyToCues()`，YouTube 走 `ytJsonToCues()`，最后由 `cuesToSrt()` / `cuesToLrc()` 输出。
+- `sanitizeCues()` 负责兜底：负数时间归零、`to <= from` 补足 0.5 秒、压平内嵌换行、丢弃空条目。
 
 ### Bilibili 字幕
 - 字幕列表来自 `/x/player/wbi/v2`，该接口**强制 WBI 签名**（`w_rid` + `wts`），缺签名返回 `-403`。

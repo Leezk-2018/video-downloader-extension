@@ -2,7 +2,14 @@
 
 > 一款专为极客设计的 Chrome 浏览器插件。支持 YouTube、YouTube Shorts、小红书、Bilibili 及抖音 (Douyin) 视频一键下载。采用 Apple 设计语言，极致简洁，无水印，无广告。
 
-![版本](https://img.shields.io/badge/版本-v3.1.0-blue) ![平台](https://img.shields.io/badge/平台-Chrome-blue) ![协议](https://img.shields.io/badge/协议-MIT-green)
+![版本](https://img.shields.io/badge/版本-v3.2.0-blue) ![平台](https://img.shields.io/badge/平台-Chrome-blue) ![协议](https://img.shields.io/badge/协议-MIT-green)
+
+---
+
+## ✨ v3.2.0 更新
+
+- 🗒️ **YouTube 字幕导出**：从页面播放器响应读取字幕轨（手动字幕 / 自动生成字幕），导出 **SRT** 或 **LRC**，保留完整时间轴。
+- 🧩 **字幕能力统一**：YouTube 与 Bilibili 共用同一套字幕区块逻辑，新增平台只需接入一个取轨接口。
 
 ---
 
@@ -31,6 +38,7 @@
 | 平台 | 支持内容 | 亮点 |
 |------|---------|------|
 | **YouTube** | 普通视频 / Shorts | 支持 4K / 1080p / MP3 提取，紧凑型预览卡片 |
+| **YouTube** | 字幕（含自动生成） | 导出 **SRT / LRC**，完整保留时间轴 |
 | **抖音** | 全站视频 / 弹窗 | **无水印** 下载，支持 SPA 切换自动重试，秒速抓取 |
 | **小红书** | 视频笔记 | **无水印** 原始码流，支持 108/115/114 优先级识别 |
 | **小红书** | 图文笔记 | 一键批量下载所有高清原图（ID 级去重） |
@@ -52,6 +60,7 @@
 ## 🔧 工作原理
 
 - **YouTube**：通过集成 [loader.to](https://loader.to) 的高性能转换引擎，实现云端解析与多画质分发。
+- **YouTube 字幕**：视频解析交给第三方，页面里没有可复用的视频数据，因此字幕单独从播放器响应（`#movie_player.getPlayerResponse()` 的 `captionTracks`）取轨，再以 `fmt=json3` 拉取内容，按 `tStartMs` / `dDurationMs` 还原时间轴，自动字幕的 `aAppend` 滚动追加会合并为单条。
 - **小红书**：利用 Chrome Scripting 注入 `MAIN` 环境读取 `window.__INITIAL_STATE__`，配合权重系统筛选最高清资源。
 - **Bilibili**：采用 **Content Script + Fetch Streams API**。直接在 B 站页面上下文发起请求，利用浏览器原生凭证（Cookie/Referer）绕过 CDN 严格防盗链，并通过 Blob 块合并实现前端下载。
 - **Bilibili 字幕**：调用 `/x/player/wbi/v2` 获取字幕轨列表，该接口强制 **WBI 签名**（`w_rid` + `wts`），插件内置 MD5 与混淆表实现签名；字幕 JSON 解析后按 `from` / `to` 还原为 **SRT（`HH:MM:SS,mmm`）** 或 **LRC（`[mm:ss.xx]`）**，完整保留时间轴。
@@ -68,7 +77,10 @@ A：悬浮球仅在 YouTube 播放页或小红书笔记详情页出现。若仍�
 A：小红书为了极速加载默认使用 WebP。本插件已优化抓取逻辑，确保下载的是 CDN 中最高清的版本。
 
 **Q：为什么字幕列表是空的？**
-A：B 站字幕接口依赖登录态，未登录时只返回空列表；视频本身没有字幕（含 AI 字幕）时同样为空。AI 生成的字幕会在语言标签后标注 `· AI`。
+A：B 站字幕接口依赖登录态，未登录时只返回空列表；YouTube 则要求视频本身带字幕轨（UP 主上传或已开启自动字幕）。两者在视频确实没有字幕时都会为空。自动生成的字幕会在语言标签后标注 `· AI`。
+
+**Q：YouTube 字幕能拿到哪些语言？**
+A：页面上有多少条字幕轨就能导出多少条，通常包括 UP 主上传的 CC 字幕和各语种的自动生成字幕。
 
 **Q：如何调整下载位置？**
 A：在页面右下角长按蓝色悬浮球，即可在垂直方向上下拖动到任意位置，系统会自动保存您的偏好。

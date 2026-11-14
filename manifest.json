@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "PureDown Pro",
-  "version": "3.1.0",
-  "description": "全能视频下载助手：支持 YouTube (4K/MP3), 小红书 (视频/图片), Bilibili (合并流/字幕) 及 抖音 (无水印)。",
+  "version": "3.2.0",
+  "description": "全能视频下载助手：支持 YouTube (4K/MP3/字幕), 小红书 (视频/图片), Bilibili (合并流/字幕) 及 抖音 (无水印)。",
   "permissions": [
     "activeTab",
     "scripting",

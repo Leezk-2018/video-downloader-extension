@@ -52,6 +52,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'START_YT_DOWNLOAD') {
     handleYouTubeDownload(message.videoId, message.formatCode);
     sendResponse({ ok: true });
+  } else if (message.type === 'EXEC_YT_SUBTITLES') {
+    handleYouTubeSubtitleList(sender.tab.id)
+      .then(data => sendResponse({ ok: true, data }))
+      .catch(err => sendResponse({ ok: false, error: err.message }));
+    return true;
+  } else if (message.type === 'EXEC_YT_SUBTITLE_TEXT') {
+    handleYouTubeSubtitleText(message)
+      .then(data => sendResponse({ ok: true, data }))
+      .catch(err => sendResponse({ ok: false, error: err.message }));
+    return true;
   } else if (message.type === 'START_XHS_DOWNLOAD') {
     handleXhsDownload(message.urls, message.type_label);
     sendResponse({ ok: true });
@@ -245,6 +255,103 @@ async function handleYouTubeDownload(videoId, formatCode) {
   } catch (err) {
     updateTask({ active: false, error: err.message });
   }
+}
+
+// ── YouTube 字幕 ─────────────────────────────────────────────────
+// 注意：视频走 loader.to 第三方解析，拿不到字幕，字幕必须从页面播放器响应取
+function extractYouTubeCaptions() {
+  try {
+    let pr = null;
+    // Shorts 用的是 #shorts-player，普通视频是 #movie_player
+    const players = [
+      document.getElementById('movie_player'),
+      document.querySelector('#shorts-player'),
+      document.querySelector('ytd-reel-video-renderer[is-active] #shorts-player'),
+    ];
+    for (const player of players) {
+      if (!player || typeof player.getPlayerResponse !== 'function') continue;
+      try {
+        pr = player.getPlayerResponse();
+      } catch (e) {}
+      if (pr) break;
+    }
+    if (!pr) pr = window.ytInitialPlayerResponse;
+
+    const tracks = pr?.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
+    return tracks
+      .filter(t => t && t.baseUrl)
+      .map(t => ({
+        lang: t.languageCode || '',
+        label: t.name?.simpleText || (t.name?.runs || []).map(r => r.text).join('') || t.languageCode || '未知',
+        url: t.baseUrl,
+        asr: t.kind === 'asr',
+      }));
+  } catch (e) {
+    return [];
+  }
+}
+
+async function handleYouTubeSubtitleList(tabId) {
+  const [res] = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: extractYouTubeCaptions,
+    world: 'MAIN',
+  });
+  return { subtitles: res?.result || [] };
+}
+
+// timedtext 的 json3 结构：events[].tStartMs / dDurationMs / segs[].utf8
+function ytJsonToCues(data) {
+  const events = Array.isArray(data?.events) ? data.events : [];
+  const cues = [];
+
+  for (const ev of events) {
+    const segs = ev?.segs;
+    if (!Array.isArray(segs)) continue;
+
+    const text = segs.map(s => s?.utf8 || '').join('').replace(/\r?\n/g, ' ').trim();
+    if (!text) continue;
+
+    const from = (Number(ev.tStartMs) || 0) / 1000;
+    const dur = (Number(ev.dDurationMs) || 0) / 1000;
+
+    // aAppend 是自动字幕的滚动追加，拼到上一条而不是新起一条
+    if (ev.aAppend === 1 && cues.length) {
+      const last = cues[cues.length - 1];
+      last.content = `${last.content} ${text}`.trim();
+      last.to = Math.max(last.to, from + dur);
+    } else {
+      cues.push({ from, to: from + dur, content: text });
+    }
+  }
+  return cues;
+}
+
+async function handleYouTubeSubtitleText({ url, lang, format, title }) {
+  if (!url) throw new Error('缺少字幕地址');
+
+  const target = new URL(url);
+  target.searchParams.set('fmt', 'json3');
+
+  const resp = await fetch(target.toString());
+  if (!resp.ok) throw new Error(`字幕文件获取失败 (${resp.status})`);
+
+  const raw = await resp.text();
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch (e) {
+    throw new Error('字幕格式解析失败');
+  }
+
+  const cues = ytJsonToCues(data);
+  if (!cues.length) throw new Error('字幕内容为空');
+
+  const fmt = format === 'lrc' ? 'lrc' : 'srt';
+  const text = fmt === 'lrc' ? cuesToLrc(cues) : cuesToSrt(cues);
+  const base = safeFileName(`${title || 'youtube'}_${lang || ''}`) || 'youtube_subtitle';
+
+  return { text, filename: `${base}.${fmt}`, count: cues.length };
 }
 
 // ── 小红书下载核心逻辑 ─────────────────────────────────────────────
@@ -465,26 +572,36 @@ function fmtLrcTime(sec) {
   return `[${pad2(Math.floor(cs / 6000))}:${pad2(Math.floor(cs % 6000 / 100))}.${pad2(cs % 100)}]`;
 }
 
-function normalizeLines(body) {
-  return body
-    .map(item => ({
-      from: Number(item?.from) || 0,
-      to: Number(item?.to) || 0,
-      content: String(item?.content ?? '').replace(/\r?\n/g, ' ').trim(),
-    }))
-    .filter(item => item.content);
+// 统一成 { from, to, content } 再序列化，B 站 body 与 YouTube json3 共用
+function sanitizeCues(cues) {
+  return (Array.isArray(cues) ? cues : [])
+    .map(cue => {
+      const from = Math.max(0, Number(cue?.from) || 0);
+      let to = Number(cue?.to) || 0;
+      if (to <= from) to = from + 0.5;
+      return { from, to, content: String(cue?.content ?? '').replace(/\r?\n/g, ' ').trim() };
+    })
+    .filter(cue => cue.content);
 }
 
-function bodyToSrt(body) {
-  const blocks = normalizeLines(body).map((item, i) =>
-    `${i + 1}\n${fmtSrtTime(item.from)} --> ${fmtSrtTime(item.to)}\n${item.content}`
+function cuesToSrt(cues) {
+  const blocks = sanitizeCues(cues).map((cue, i) =>
+    `${i + 1}\n${fmtSrtTime(cue.from)} --> ${fmtSrtTime(cue.to)}\n${cue.content}`
   );
   return '\uFEFF' + blocks.join('\n\n') + '\n';
 }
 
-function bodyToLrc(body) {
-  const lines = normalizeLines(body).map(item => `${fmtLrcTime(item.from)}${item.content}`);
+function cuesToLrc(cues) {
+  const lines = sanitizeCues(cues).map(cue => `${fmtLrcTime(cue.from)}${cue.content}`);
   return '\uFEFF' + lines.join('\n') + '\n';
+}
+
+function biliBodyToCues(body) {
+  return (Array.isArray(body) ? body : []).map(item => ({
+    from: Number(item?.from) || 0,
+    to: Number(item?.to) || 0,
+    content: item?.content ?? '',
+  }));
 }
 
 function safeFileName(name) {
@@ -505,7 +622,8 @@ async function handleBiliSubtitleText({ url, lang, format, title }) {
   if (!body.length) throw new Error('字幕内容为空');
 
   const fmt = format === 'lrc' ? 'lrc' : 'srt';
-  const text = fmt === 'lrc' ? bodyToLrc(body) : bodyToSrt(body);
+  const cues = biliBodyToCues(body);
+  const text = fmt === 'lrc' ? cuesToLrc(cues) : cuesToSrt(cues);
   const base = safeFileName(`${title || 'bilibili'}_${lang || ''}`) || 'bilibili_subtitle';
 
   return { text, filename: `${base}.${fmt}`, count: body.length };
