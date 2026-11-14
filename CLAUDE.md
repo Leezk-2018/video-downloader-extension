@@ -39,6 +39,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - `baseUrl` 已带签名参数，直接追加/覆盖 `fmt=json3` 即可拿到 JSON，不需要额外签名。
 - json3 结构：`events[].tStartMs` / `dDurationMs` / `segs[].utf8`；自动字幕的滚动追加事件带 `aAppend: 1`，要合并进上一条而不是新起一条。
 - 字幕 CDN 是 `www.youtube.com/api/timedtext`，已被现有 `host_permissions` 覆盖，无需新增权限。
+- **POT 限制（重要）**：web 客户端的 timedtext 现在必须带 `pot` 令牌，否则返回 **200 + 空 body**（不是 403，容易被误判为解析失败）。页面 `getPlayerResponse()` 给的正是 web 客户端的 `baseUrl`，所以自动字幕经常取不到内容。
+- 兜底顺序：SW 直连 → 页面上下文（同源+Cookie）→ **innertube `player` 接口换 iOS/ANDROID/TV 客户端重新取轨**（这些客户端的字幕不需要 pot）→ 按 `langCode` + `asr` 匹配轨道后下载。
+- 解析同时兼容 json3 与 XML（srv1 `<text start dur>`、srv3 `<p t d>`），因为 `fmt` 不一定被接受。
 
 ### 字幕序列化（两平台共用）
 - 统一转成 `{ from, to, content }` 再序列化：B 站走 `biliBodyToCues()`，YouTube 走 `ytJsonToCues()`，最后由 `cuesToSrt()` / `cuesToLrc()` 输出。

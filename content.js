@@ -537,6 +537,8 @@
       type: state.textMsg,
       url: state.selected.url,
       lang: state.selected.label,
+      langCode: state.selected.lang || '',
+      asr: !!(state.selected.ai || state.selected.asr),
       format: state.format,
       title: cleanPageTitle(),
     };

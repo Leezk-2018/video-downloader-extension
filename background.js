@@ -437,7 +437,58 @@ async function fetchTimedtextInPage(url) {
   }
 }
 
-async function handleYouTubeSubtitleText({ url, lang, format, title, tabId }) {
+// web 客户端的字幕现在必须带 pot，否则返回 200 + 空 body；
+// iOS / TV 客户端不受影响，所以用它重新取一次轨
+// ⚠️ 会被序列化注入 MAIN world，只能引用自身作用域
+async function fetchTracksViaInnertube(videoId) {
+  const tag = '[PureDown/Sub][MAIN/innertube]';
+  try {
+    const cfg = window.ytcfg;
+    const key = cfg && typeof cfg.get === 'function' ? cfg.get('INNERTUBE_API_KEY') : null;
+    if (!key) return { error: 'missing INNERTUBE_API_KEY' };
+
+    const clients = [
+      { clientName: 'IOS', clientVersion: '20.10.4', deviceMake: 'Apple', deviceModel: 'iPhone16,2', osName: 'iPhone', osVersion: '18.3.2.22D82' },
+      { clientName: 'ANDROID', clientVersion: '19.44.38', androidSdkVersion: 30, osName: 'Android', osVersion: '11' },
+      { clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER', clientVersion: '2.0' },
+    ];
+
+    for (const client of clients) {
+      try {
+        const resp = await fetch(`/youtubei/v1/player?key=${key}&prettyPrint=false`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            context: { client: { ...client, hl: 'en', gl: 'US' } },
+            videoId,
+          }),
+        });
+        const data = await resp.json();
+        const tracks = data?.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
+        console.log(tag, client.clientName, { status: resp.status, tracks: tracks.length, playability: data?.playabilityStatus?.status });
+        if (tracks.length) {
+          return {
+            client: client.clientName,
+            tracks: tracks.map(t => ({
+              lang: t.languageCode || '',
+              label: t.name?.simpleText || (t.name?.runs || []).map(r => r.text).join('') || t.languageCode || '',
+              url: String(t.baseUrl).replace(/\\u0026/g, '&'),
+              asr: t.kind === 'asr',
+            })),
+          };
+        }
+      } catch (e) {
+        console.warn(tag, client.clientName, '失败:', e && e.message);
+      }
+    }
+    return { error: 'all clients failed' };
+  } catch (e) {
+    return { error: String(e && e.message) };
+  }
+}
+
+async function handleYouTubeSubtitleText({ url, lang, langCode, asr, format, title, tabId }) {
   subLog('开始导出字幕:', { lang, format, title, tabId, urlLen: String(url || '').length });
   if (!url) throw new Error('缺少字幕地址');
 
@@ -509,6 +560,66 @@ async function handleYouTubeSubtitleText({ url, lang, format, title, tabId }) {
     }
   }
 
+  // 最后一道：web 客户端的字幕需要 pot，改用 iOS / TV 客户端重新取轨再下载
+  if (!cues.length && tabId) {
+    const videoId = target.searchParams.get('v') || '';
+    if (videoId) {
+      subLog('改用非 web 客户端取轨, videoId =', videoId);
+      try {
+        const [trackRes] = await chrome.scripting.executeScript({
+          target: { tabId },
+          func: fetchTracksViaInnertube,
+          args: [videoId],
+          world: 'MAIN',
+        });
+        const info = trackRes?.result;
+        subLog('非 web 客户端取轨结果:', {
+          client: info?.client,
+          error: info?.error,
+          count: info?.tracks?.length || 0,
+        });
+
+        const tracks = info?.tracks || [];
+        const picked = (langCode && tracks.find(t => t.lang === langCode && t.asr === !!asr))
+          || (langCode && tracks.find(t => t.lang === langCode))
+          || tracks[0];
+
+        if (picked) {
+          subLog('选中轨道:', { lang: picked.lang, label: picked.label, asr: picked.asr });
+          const trackUrl = new URL(picked.url);
+          trackUrl.searchParams.set('fmt', 'json3');
+
+          const [textRes] = await chrome.scripting.executeScript({
+            target: { tabId },
+            func: fetchTimedtextInPage,
+            args: [trackUrl.toString()],
+            world: 'MAIN',
+          });
+          const r = textRes?.result;
+          subLog('非 web 客户端字幕响应:', {
+            status: r?.status,
+            ok: r?.ok,
+            length: r?.text?.length || 0,
+            head: (r?.text || '').slice(0, 200),
+          });
+
+          if (r?.text) {
+            const d = tryParseJson(r.text);
+            const c = d ? ytJsonToCues(d) : parseTranscriptXml(r.text);
+            if (c.length) {
+              raw = r.text;
+              data = d;
+              cues = c;
+              source = `innertube-${info.client}`;
+            }
+          }
+        }
+      } catch (e) {
+        subErr('非 web 客户端取轨失败:', e && e.message);
+      }
+    }
+  }
+
   subLog('解析结果:', {
     source,
     mode: data ? 'json3' : 'xml',
@@ -519,7 +630,7 @@ async function handleYouTubeSubtitleText({ url, lang, format, title, tabId }) {
 
   if (!cues.length) {
     subErr('无可解析字幕内容，原始响应头部:', raw.slice(0, 300));
-    throw new Error(`字幕内容为空（返回 ${raw.length} 字节，可能被风控拦截）`);
+    throw new Error(`字幕内容为空（web 与非 web 客户端均未返回数据，可能被风控拦截）`);
   }
 
   const fmt = format === 'lrc' ? 'lrc' : 'srt';
