@@ -2,6 +2,7 @@
   "manifest_version": 3,
   "name": "PureDown Pro",
   "version": "3.2.0",
+  "minimum_chrome_version": "111",
   "description": "全能视频下载助手：支持 YouTube (4K/MP3/字幕), 小红书 (视频/图片), Bilibili (合并流/字幕) 及 抖音 (无水印)。",
   "permissions": [
     "activeTab",
@@ -40,6 +41,12 @@
     }
   },
   "content_scripts": [
+    {
+      "matches": ["https://www.youtube.com/*"],
+      "js": ["caption-hook.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
     {
       "matches": [
         "https://www.youtube.com/watch*",

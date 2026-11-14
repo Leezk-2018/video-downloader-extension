@@ -60,7 +60,7 @@
 ## 🔧 工作原理
 
 - **YouTube**：通过集成 [loader.to](https://loader.to) 的高性能转换引擎，实现云端解析与多画质分发。
-- **YouTube 字幕**：视频解析交给第三方，页面里没有可复用的视频数据，因此字幕单独从播放器响应（`#movie_player.getPlayerResponse()` 的 `captionTracks`）取轨，再以 `fmt=json3` 拉取内容，按 `tStartMs` / `dDurationMs` 还原时间轴，自动字幕的 `aAppend` 滚动追加会合并为单条。
+- **YouTube 字幕**：视频解析交给第三方，页面里没有可复用的视频数据，因此字幕从播放器响应（`#movie_player.getPlayerResponse()` 的 `captionTracks`）取轨。**内容不再二次请求**——插件在页面加载前 hook 住 `fetch` / `XHR`，直接读取播放器自己请求到的字幕响应体；缓存没有时让播放器切到目标字幕轨触发一次请求，再读结果，用完恢复原状。这样可绕开 YouTube 对字幕接口的 POT 风控。解析兼容 json3 / XML / VTT，自动字幕的 `aAppend` 滚动追加会合并为单条。
 - **小红书**：利用 Chrome Scripting 注入 `MAIN` 环境读取 `window.__INITIAL_STATE__`，配合权重系统筛选最高清资源。
 - **Bilibili**：采用 **Content Script + Fetch Streams API**。直接在 B 站页面上下文发起请求，利用浏览器原生凭证（Cookie/Referer）绕过 CDN 严格防盗链，并通过 Blob 块合并实现前端下载。
 - **Bilibili 字幕**：调用 `/x/player/wbi/v2` 获取字幕轨列表，该接口强制 **WBI 签名**（`w_rid` + `wts`），插件内置 MD5 与混淆表实现签名；字幕 JSON 解析后按 `from` / `to` 还原为 **SRT（`HH:MM:SS,mmm`）** 或 **LRC（`[mm:ss.xx]`）**，完整保留时间轴。

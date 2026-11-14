@@ -437,57 +437,6 @@ async function fetchTimedtextInPage(url) {
   }
 }
 
-// web 客户端的字幕现在必须带 pot，否则返回 200 + 空 body；
-// iOS / TV 客户端不受影响，所以用它重新取一次轨
-// ⚠️ 会被序列化注入 MAIN world，只能引用自身作用域
-async function fetchTracksViaInnertube(videoId) {
-  const tag = '[PureDown/Sub][MAIN/innertube]';
-  try {
-    const cfg = window.ytcfg;
-    const key = cfg && typeof cfg.get === 'function' ? cfg.get('INNERTUBE_API_KEY') : null;
-    if (!key) return { error: 'missing INNERTUBE_API_KEY' };
-
-    const clients = [
-      { clientName: 'IOS', clientVersion: '20.10.4', deviceMake: 'Apple', deviceModel: 'iPhone16,2', osName: 'iPhone', osVersion: '18.3.2.22D82' },
-      { clientName: 'ANDROID', clientVersion: '19.44.38', androidSdkVersion: 30, osName: 'Android', osVersion: '11' },
-      { clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER', clientVersion: '2.0' },
-    ];
-
-    for (const client of clients) {
-      try {
-        const resp = await fetch(`/youtubei/v1/player?key=${key}&prettyPrint=false`, {
-          method: 'POST',
-          credentials: 'include',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            context: { client: { ...client, hl: 'en', gl: 'US' } },
-            videoId,
-          }),
-        });
-        const data = await resp.json();
-        const tracks = data?.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
-        console.log(tag, client.clientName, { status: resp.status, tracks: tracks.length, playability: data?.playabilityStatus?.status });
-        if (tracks.length) {
-          return {
-            client: client.clientName,
-            tracks: tracks.map(t => ({
-              lang: t.languageCode || '',
-              label: t.name?.simpleText || (t.name?.runs || []).map(r => r.text).join('') || t.languageCode || '',
-              url: String(t.baseUrl).replace(/\\u0026/g, '&'),
-              asr: t.kind === 'asr',
-            })),
-          };
-        }
-      } catch (e) {
-        console.warn(tag, client.clientName, '失败:', e && e.message);
-      }
-    }
-    return { error: 'all clients failed' };
-  } catch (e) {
-    return { error: String(e && e.message) };
-  }
-}
-
 // web 客户端的字幕必须带 pot。页面播放器自己请求字幕时会带上，
 // 从 resource timing 里把它捞出来复用（必要时点一下 CC 按钮触发一次请求）
 // ⚠️ 会被序列化注入 MAIN world，只能引用自身作用域
@@ -566,46 +515,195 @@ async function captureCaptionPot() {
   return { error: 'no-pot' };
 }
 
+// VTT（播放器有时以 webvtt 返回）
+function parseVtt(raw) {
+  if (!raw || raw.indexOf('-->') === -1) return [];
+  const cues = [];
+  const timeRe = /(\d{2}):(\d{2}):(\d{2})[.,](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[.,](\d{3})/;
+
+  for (const block of raw.split(/\r?\n\r?\n/)) {
+    const lines = block.split(/\r?\n/);
+    const idx = lines.findIndex(line => timeRe.test(line));
+    if (idx === -1) continue;
+
+    const m = timeRe.exec(lines[idx]);
+    const from = (+m[1]) * 3600 + (+m[2]) * 60 + (+m[3]) + (+m[4]) / 1000;
+    const to = (+m[5]) * 3600 + (+m[6]) * 60 + (+m[7]) + (+m[8]) / 1000;
+    const content = lines.slice(idx + 1).join(' ').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+    if (content) cues.push({ from, to, content });
+  }
+  return cues;
+}
+
+// 播放器返回的格式不固定：json3 / XML / VTT 都要能接住
+function parseAny(raw) {
+  const data = tryParseJson(raw);
+  if (data) {
+    const cues = ytJsonToCues(data);
+    if (cues.length) return { data, cues, mode: 'json3' };
+  }
+  let cues = parseTranscriptXml(raw);
+  if (cues.length) return { data: null, cues, mode: 'xml' };
+  cues = parseVtt(raw);
+  if (cues.length) return { data: null, cues, mode: 'vtt' };
+  return { data: null, cues: [], mode: 'unknown' };
+}
+
+// 读取播放器已捕获的字幕响应体（由 caption-hook.js 在 document_start 埋点）
+// 缓存没有时，可选地让播放器自己请求一次，我们只读取结果，不自己发请求
+// ⚠️ 会被序列化注入 MAIN world，只能引用自身作用域
+async function grabCapturedCaption(options) {
+  const tag = '[PureDown/Sub][MAIN/grab]';
+  const opts = options || {};
+  const langCode = opts.langCode || '';
+  const wantAsr = !!opts.asr;
+  const doTrigger = !!opts.trigger;
+  const timeout = opts.timeoutMs || 5000;
+
+  const readCache = () => (Array.isArray(window.__puredownCaptions) ? window.__puredownCaptions : []);
+
+  const match = () => {
+    const list = readCache();
+    if (!list.length) return null;
+
+    const scored = [];
+    for (const item of list) {
+      try {
+        const u = new URL(item.url);
+        const lang = u.searchParams.get('lang') || '';
+        if (langCode && lang !== langCode) continue;
+        const kind = u.searchParams.get('kind') || '';
+        const score = (wantAsr ? kind === 'asr' : kind !== 'asr') ? 10 : 0;
+        scored.push({ item, score });
+      } catch (e) {}
+    }
+    if (!scored.length) return null;
+    scored.sort((a, b) => b.score - a.score);
+    return scored[0].item;
+  };
+
+  const hit = match();
+  if (hit) {
+    console.log(tag, '缓存命中:', { length: hit.text.length, total: readCache().length });
+    return { text: hit.text, url: hit.url, source: 'cache' };
+  }
+
+  if (!doTrigger) return { error: 'cache-miss' };
+
+  const player = [document.getElementById('movie_player'), document.getElementById('shorts-player')]
+    .find(p => p && typeof p.setOption === 'function');
+  if (!player) {
+    console.log(tag, '未找到播放器，无法触发');
+    return { error: 'no-player' };
+  }
+
+  let prevTrack = null;
+  try {
+    prevTrack = typeof player.getOption === 'function' ? player.getOption('captions', 'track') : null;
+    const list = typeof player.getOption === 'function' ? player.getOption('captions', 'tracklist') : null;
+    if (!Array.isArray(list) || !list.length) return { error: 'no-tracklist' };
+
+    const picked = list.find(t => t.languageCode === langCode && (wantAsr ? t.kind === 'asr' : t.kind !== 'asr'))
+      || list.find(t => t.languageCode === langCode)
+      || list[0];
+
+    player.setOption('captions', 'track', picked);
+    console.log(tag, '已切换字幕轨触发请求:', { lang: picked.languageCode, kind: picked.kind || '', total: list.length });
+  } catch (e) {
+    return { error: 'select-failed:' + (e && e.message) };
+  }
+
+  const deadline = Date.now() + timeout;
+  let found = null;
+  while (Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 120));
+    found = match();
+    if (found) break;
+  }
+
+  try { player.setOption('captions', 'track', prevTrack || {}); } catch (e) {}
+
+  if (!found) {
+    console.log(tag, '等待超时，仍未捕获到字幕响应');
+    return { error: 'timeout' };
+  }
+  console.log(tag, '触发后捕获成功:', { length: found.text.length });
+  return { text: found.text, url: found.url, source: 'triggered' };
+}
+
 async function handleYouTubeSubtitleText({ url, lang, langCode, asr, format, title, tabId }) {
-  subLog('开始导出字幕:', { lang, format, title, tabId, urlLen: String(url || '').length });
+  subLog('开始导出字幕:', { lang, langCode, asr, format, title, tabId, urlLen: String(url || '').length });
   if (!url) throw new Error('缺少字幕地址');
 
   const target = new URL(url);
   target.searchParams.set('fmt', 'json3');
   const finalUrl = target.toString();
-  subLog('请求 timedtext:', finalUrl.slice(0, 300));
 
   let raw = '';
-  let source = 'service-worker';
+  let source = 'none';
+  let parsed = { data: null, cues: [], mode: 'unknown' };
   let potNote = '未尝试';
 
-  try {
-    const resp = await fetch(finalUrl, { credentials: 'include' });
-    raw = await resp.text();
-    subLog('SW 响应:', {
-      status: resp.status,
-      ok: resp.ok,
-      contentType: resp.headers.get('content-type'),
-      length: raw.length,
-      head: raw.slice(0, 200),
-    });
-    if (!resp.ok && !raw) throw new Error(`字幕文件获取失败 (${resp.status})`);
-  } catch (e) {
-    subErr('SW 请求异常:', e && e.message);
+  const take = (text, label) => {
+    const p = parseAny(text);
+    subLog(`解析[${label}]:`, { mode: p.mode, cueCount: p.cues.length, length: (text || '').length });
+    if (!p.cues.length) return false;
+    raw = text;
+    parsed = p;
+    source = label;
+    return true;
+  };
+
+  // ① 首选：直接读播放器已经收到的响应，完全不发请求
+  if (tabId) {
+    try {
+      const [cap] = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: grabCapturedCaption,
+        args: [{ langCode, asr: !!asr, trigger: false }],
+        world: 'MAIN',
+      });
+      const c = cap?.result;
+      subLog('读取捕获缓存:', c ? { source: c.source, error: c.error, length: c.text ? c.text.length : 0 } : null);
+      if (c?.text) take(c.text, 'captured');
+    } catch (e) {
+      subErr('读取捕获缓存失败:', e && e.message);
+    }
   }
 
-  let data = tryParseJson(raw);
-  let cues = data ? ytJsonToCues(data) : parseTranscriptXml(raw);
+  // ② 缓存里没有：让播放器自己请求一次，我们只取结果
+  if (!parsed.cues.length && tabId) {
+    try {
+      const [cap] = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: grabCapturedCaption,
+        args: [{ langCode, asr: !!asr, trigger: true, timeoutMs: 5000 }],
+        world: 'MAIN',
+      });
+      const c = cap?.result;
+      subLog('触发播放器请求后捕获:', c ? { source: c.source, error: c.error, length: c.text ? c.text.length : 0 } : null);
+      if (c?.text) take(c.text, `captured-${c.source || 'triggered'}`);
+    } catch (e) {
+      subErr('触发捕获失败:', e && e.message);
+    }
+  }
 
-  // 后台拿不到有效内容时，改用页面上下文（同源 + Cookie）重试：
-  // 先试 json3，再试原始 URL（不覆盖 fmt，通常返回 srv3 XML）
-  if (!cues.length && tabId) {
-    const attempts = [
-      { url: finalUrl, source: 'page-json3' },
-      { url, source: 'page-original' },
-    ];
-    for (const attempt of attempts) {
-      subLog('改用页面上下文重试:', attempt.source);
+  // ③ 兜底：自己请求（SW → 页面上下文 → 复用 pot）
+  if (!parsed.cues.length) {
+    subLog('捕获失败，退回自行请求');
+    try {
+      const resp = await fetch(finalUrl, { credentials: 'include' });
+      const text = await resp.text();
+      subLog('SW 响应:', { status: resp.status, ok: resp.ok, length: text.length, head: text.slice(0, 160) });
+      if (text) take(text, 'service-worker');
+    } catch (e) {
+      subErr('SW 请求异常:', e && e.message);
+    }
+  }
+
+  if (!parsed.cues.length && tabId) {
+    for (const attempt of [{ url: finalUrl, label: 'page-json3' }, { url, label: 'page-original' }]) {
+      subLog('页面上下文重试:', attempt.label);
       try {
         const [res] = await chrome.scripting.executeScript({
           target: { tabId },
@@ -615,32 +713,19 @@ async function handleYouTubeSubtitleText({ url, lang, langCode, asr, format, tit
         });
         const r = res?.result;
         subLog('页面上下文响应:', {
-          source: attempt.source,
+          label: attempt.label,
           status: r?.status,
-          ok: r?.ok,
-          error: r?.error,
-          length: r?.text?.length || 0,
-          head: (r?.text || '').slice(0, 200),
+          length: r?.text ? r.text.length : 0,
+          head: (r?.text || '').slice(0, 160),
         });
-        if (!r?.text) continue;
-
-        const pageData = tryParseJson(r.text);
-        const pageCues = pageData ? ytJsonToCues(pageData) : parseTranscriptXml(r.text);
-        if (pageCues.length) {
-          raw = r.text;
-          data = pageData;
-          cues = pageCues;
-          source = attempt.source;
-          break;
-        }
+        if (r?.text && take(r.text, attempt.label)) break;
       } catch (e) {
-        subErr('页面上下文重试失败:', attempt.source, e && e.message);
+        subErr('页面上下文重试失败:', e && e.message);
       }
     }
   }
 
-  // 关键一步：从播放器自己的字幕请求里取 pot，拼到我们的 URL 上重试
-  if (!cues.length && tabId) {
+  if (!parsed.cues.length && tabId) {
     subLog('尝试复用播放器自身的 pot 令牌');
     try {
       const [potRes] = await chrome.scripting.executeScript({
@@ -665,107 +750,32 @@ async function handleYouTubeSubtitleText({ url, lang, langCode, asr, format, tit
           world: 'MAIN',
         });
         const r = res?.result;
-        subLog('带 pot 的字幕响应:', {
-          status: r?.status,
-          ok: r?.ok,
-          length: r?.text?.length || 0,
-          head: (r?.text || '').slice(0, 200),
-        });
-
-        if (r?.text) {
-          const d = tryParseJson(r.text);
-          const c = d ? ytJsonToCues(d) : parseTranscriptXml(r.text);
-          if (c.length) {
-            raw = r.text;
-            data = d;
-            cues = c;
-            source = 'page-pot';
-          }
-        }
+        subLog('带 pot 的字幕响应:', { status: r?.status, length: r?.text ? r.text.length : 0 });
+        if (r?.text) take(r.text, 'page-pot');
       }
     } catch (e) {
       subErr('pot 方案失败:', e && e.message);
     }
   }
 
-  // 最后一道：换成非 web 客户端取轨（浏览器里常因 UA 受限被判定 LOGIN_REQUIRED）
-  if (!cues.length && tabId) {
-    const videoId = target.searchParams.get('v') || '';
-    if (videoId) {
-      subLog('改用非 web 客户端取轨, videoId =', videoId);
-      try {
-        const [trackRes] = await chrome.scripting.executeScript({
-          target: { tabId },
-          func: fetchTracksViaInnertube,
-          args: [videoId],
-          world: 'MAIN',
-        });
-        const info = trackRes?.result;
-        subLog('非 web 客户端取轨结果:', {
-          client: info?.client,
-          error: info?.error,
-          count: info?.tracks?.length || 0,
-        });
-
-        const tracks = info?.tracks || [];
-        const picked = (langCode && tracks.find(t => t.lang === langCode && t.asr === !!asr))
-          || (langCode && tracks.find(t => t.lang === langCode))
-          || tracks[0];
-
-        if (picked) {
-          subLog('选中轨道:', { lang: picked.lang, label: picked.label, asr: picked.asr });
-          const trackUrl = new URL(picked.url);
-          trackUrl.searchParams.set('fmt', 'json3');
-
-          const [textRes] = await chrome.scripting.executeScript({
-            target: { tabId },
-            func: fetchTimedtextInPage,
-            args: [trackUrl.toString()],
-            world: 'MAIN',
-          });
-          const r = textRes?.result;
-          subLog('非 web 客户端字幕响应:', {
-            status: r?.status,
-            ok: r?.ok,
-            length: r?.text?.length || 0,
-            head: (r?.text || '').slice(0, 200),
-          });
-
-          if (r?.text) {
-            const d = tryParseJson(r.text);
-            const c = d ? ytJsonToCues(d) : parseTranscriptXml(r.text);
-            if (c.length) {
-              raw = r.text;
-              data = d;
-              cues = c;
-              source = `innertube-${info.client}`;
-            }
-          }
-        }
-      } catch (e) {
-        subErr('非 web 客户端取轨失败:', e && e.message);
-      }
-    }
-  }
-
   subLog('解析结果:', {
     source,
-    mode: data ? 'json3' : 'xml',
-    eventCount: Array.isArray(data?.events) ? data.events.length : 0,
-    cueCount: cues.length,
-    firstCue: cues[0] || null,
+    mode: parsed.mode,
+    cueCount: parsed.cues.length,
+    firstCue: parsed.cues[0] || null,
   });
 
-  if (!cues.length) {
+  if (!parsed.cues.length) {
     subErr('无可解析字幕内容，原始响应头部:', raw.slice(0, 300));
-    throw new Error(`字幕内容为空（${potNote}）`);
+    throw new Error(`未获取到字幕内容（捕获与自行请求均失败；${potNote}）`);
   }
 
+  const cues = parsed.cues;
   const fmt = format === 'lrc' ? 'lrc' : 'srt';
   const text = fmt === 'lrc' ? cuesToLrc(cues) : cuesToSrt(cues);
   const base = safeFileName(`${title || 'youtube'}_${lang || ''}`) || 'youtube_subtitle';
 
-  subLog('导出完成:', { filename: `${base}.${fmt}`, count: cues.length, textLen: text.length });
+  subLog('导出完成:', { filename: `${base}.${fmt}`, count: cues.length, textLen: text.length, source });
   return { text, filename: `${base}.${fmt}`, count: cues.length };
 }
 

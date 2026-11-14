@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目概述
 
-这是一个 Chrome 浏览器扩展（Manifest V3），用于从 YouTube、小红书、Bilibili 和抖音下载视频/图片，并支持导出 Bilibili 字幕（SRT / LRC）。
+这是一个 Chrome 浏览器扩展（Manifest V3），用于从 YouTube、小红书、Bilibili 和抖音下载视频/图片，并支持导出 YouTube 与 Bilibili 字幕（SRT / LRC）。
 
 ## 架构概览
 
@@ -12,6 +12,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ├── manifest.json       # 扩展配置（Manifest V3）
 ├── background.js       # Service Worker，处理下载核心逻辑
 ├── content.js          # 页面注入脚本，创建浮动按钮和面板 UI
+├── caption-hook.js     # YouTube 字幕响应捕获（document_start, MAIN world）
 ├── content.css         # 注入样式
 ├── popup.html/js/css   # 扩展弹窗设置页面（悬浮球开关）
 └── icons/              # 插件图标
@@ -36,6 +37,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ### YouTube 字幕
 - **YouTube 视频链路拿不到字幕**：视频走 loader.to 第三方转换，页面里没有可复用的视频数据，字幕必须单独取。
 - 字幕轨来自播放器响应 `#movie_player.getPlayerResponse().captions.playerCaptionsTracklistRenderer.captionTracks`；Shorts 页面的容器是 `#shorts-player`，所以 `extractYouTubeCaptions()` 按 `#movie_player → #shorts-player → ytInitialPlayerResponse` 依次回退。
+- **主方案是"读"而不是"请求"**：`caption-hook.js` 以 `document_start` + `world: MAIN` 注入，hook 住 `fetch` / `XMLHttpRequest`，把播放器自己请求到的 `/api/timedtext` 响应体缓存到 `window.__puredownCaptions`。导出时直接读缓存，**零请求**。
+- 缓存里没有时，用 `player.setOption('captions','track',track)` 切到目标轨道，让播放器自己去请求，我们只等缓存出现（`grabCapturedCaption` 内部轮询 5s），结束后恢复原轨道。**不自己发 timedtext 请求，也就不需要 pot。**
+- 解析统一走 `parseAny()`：json3 / XML（srv1、srv3）/ VTT 都能接住，因为播放器返回的格式不固定。
 - `baseUrl` 已带签名参数，直接追加/覆盖 `fmt=json3` 即可拿到 JSON，不需要额外签名。
 - json3 结构：`events[].tStartMs` / `dDurationMs` / `segs[].utf8`；自动字幕的滚动追加事件带 `aAppend: 1`，要合并进上一条而不是新起一条。
 - 字幕 CDN 是 `www.youtube.com/api/timedtext`，已被现有 `host_permissions` 覆盖，无需新增权限。
