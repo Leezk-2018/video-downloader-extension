@@ -65,7 +65,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .catch(err => { subErr('取字幕轨失败:', err && err.message); sendResponse({ ok: false, error: err.message }); });
     return true;
   } else if (message.type === 'EXEC_YT_SUBTITLE_TEXT') {
-    handleYouTubeSubtitleText(message)
+    handleYouTubeSubtitleText({ ...message, tabId: sender.tab?.id })
       .then(data => sendResponse({ ok: true, data }))
       .catch(err => { subErr('导出字幕失败:', err && err.message); sendResponse({ ok: false, error: err.message }); });
     return true;
@@ -369,8 +369,76 @@ function ytJsonToCues(data) {
   return cues;
 }
 
-async function handleYouTubeSubtitleText({ url, lang, format, title }) {
-  subLog('开始导出字幕:', { lang, format, title, urlLen: String(url || '').length });
+function tryParseJson(raw) {
+  if (!raw) return null;
+  const cleaned = raw.replace(/^\uFEFF/, '').trim();
+  if (!cleaned.startsWith('{') && !cleaned.startsWith('[')) return null;
+  try {
+    return JSON.parse(cleaned);
+  } catch (e) {
+    return null;
+  }
+}
+
+function decodeEntities(str) {
+  return str
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&apos;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&#(\d+);/g, (_, d) => String.fromCharCode(Number(d)));
+}
+
+// fmt 不被接受时会退回 XML：srv1 是 <text start dur>，srv3 是 <p t d><s>
+function parseTranscriptXml(raw) {
+  if (!raw || raw.indexOf('<') === -1) return [];
+  const cues = [];
+
+  const textRe = /<text\b([^>]*)>([\s\S]*?)<\/text>/g;
+  let m;
+  while ((m = textRe.exec(raw))) {
+    const attrs = m[1];
+    const start = /start="([\d.]+)"/.exec(attrs);
+    const dur = /dur="([\d.]+)"/.exec(attrs);
+    const content = decodeEntities(m[2]).replace(/<[^>]+>/g, '').replace(/\r?\n/g, ' ').trim();
+    if (!content) continue;
+    const from = start ? parseFloat(start[1]) || 0 : 0;
+    const d = dur ? parseFloat(dur[1]) || 0 : 0;
+    cues.push({ from, to: from + d, content });
+  }
+  if (cues.length) return cues;
+
+  const pRe = /<p\b([^>]*)>([\s\S]*?)<\/p>/g;
+  while ((m = pRe.exec(raw))) {
+    const attrs = m[1];
+    const t = /\bt="(\d+)"/.exec(attrs);
+    const d = /\bd="(\d+)"/.exec(attrs);
+    const content = decodeEntities(m[2]).replace(/<[^>]+>/g, '').replace(/\r?\n/g, ' ').trim();
+    if (!content) continue;
+    const from = t ? (parseInt(t[1], 10) || 0) / 1000 : 0;
+    const dur = d ? (parseInt(d[1], 10) || 0) / 1000 : 0;
+    cues.push({ from, to: from + dur, content });
+  }
+  return cues;
+}
+
+// 在页面上下文重试：同源请求会带上 Cookie，最接近播放器自身的行为
+// ⚠️ 会被序列化注入 MAIN world，只能引用自身作用域
+async function fetchTimedtextInPage(url) {
+  try {
+    const resp = await fetch(url, { credentials: 'include' });
+    const text = await resp.text();
+    return { ok: resp.ok, status: resp.status, text };
+  } catch (e) {
+    return { ok: false, status: 0, text: '', error: String(e && e.message) };
+  }
+}
+
+async function handleYouTubeSubtitleText({ url, lang, format, title, tabId }) {
+  subLog('开始导出字幕:', { lang, format, title, tabId, urlLen: String(url || '').length });
   if (!url) throw new Error('缺少字幕地址');
 
   const target = new URL(url);
@@ -378,34 +446,81 @@ async function handleYouTubeSubtitleText({ url, lang, format, title }) {
   const finalUrl = target.toString();
   subLog('请求 timedtext:', finalUrl.slice(0, 300));
 
-  const resp = await fetch(finalUrl);
-  const raw = await resp.text();
-  subLog('timedtext 响应:', {
-    status: resp.status,
-    ok: resp.ok,
-    contentType: resp.headers.get('content-type'),
-    length: raw.length,
-    head: raw.slice(0, 200),
-  });
+  let raw = '';
+  let source = 'service-worker';
 
-  if (!resp.ok) throw new Error(`字幕文件获取失败 (${resp.status})`);
-
-  let data;
   try {
-    data = JSON.parse(raw);
+    const resp = await fetch(finalUrl, { credentials: 'include' });
+    raw = await resp.text();
+    subLog('SW 响应:', {
+      status: resp.status,
+      ok: resp.ok,
+      contentType: resp.headers.get('content-type'),
+      length: raw.length,
+      head: raw.slice(0, 200),
+    });
+    if (!resp.ok && !raw) throw new Error(`字幕文件获取失败 (${resp.status})`);
   } catch (e) {
-    subErr('JSON 解析失败，响应不是 json3。原文头部:', raw.slice(0, 300));
-    throw new Error('字幕格式解析失败');
+    subErr('SW 请求异常:', e && e.message);
   }
 
-  const cues = ytJsonToCues(data);
-  subLog('json3 解析结果:', {
+  let data = tryParseJson(raw);
+  let cues = data ? ytJsonToCues(data) : parseTranscriptXml(raw);
+
+  // 后台拿不到有效内容时，改用页面上下文（同源 + Cookie）重试：
+  // 先试 json3，再试原始 URL（不覆盖 fmt，通常返回 srv3 XML）
+  if (!cues.length && tabId) {
+    const attempts = [
+      { url: finalUrl, source: 'page-json3' },
+      { url, source: 'page-original' },
+    ];
+    for (const attempt of attempts) {
+      subLog('改用页面上下文重试:', attempt.source);
+      try {
+        const [res] = await chrome.scripting.executeScript({
+          target: { tabId },
+          func: fetchTimedtextInPage,
+          args: [attempt.url],
+          world: 'MAIN',
+        });
+        const r = res?.result;
+        subLog('页面上下文响应:', {
+          source: attempt.source,
+          status: r?.status,
+          ok: r?.ok,
+          error: r?.error,
+          length: r?.text?.length || 0,
+          head: (r?.text || '').slice(0, 200),
+        });
+        if (!r?.text) continue;
+
+        const pageData = tryParseJson(r.text);
+        const pageCues = pageData ? ytJsonToCues(pageData) : parseTranscriptXml(r.text);
+        if (pageCues.length) {
+          raw = r.text;
+          data = pageData;
+          cues = pageCues;
+          source = attempt.source;
+          break;
+        }
+      } catch (e) {
+        subErr('页面上下文重试失败:', attempt.source, e && e.message);
+      }
+    }
+  }
+
+  subLog('解析结果:', {
+    source,
+    mode: data ? 'json3' : 'xml',
     eventCount: Array.isArray(data?.events) ? data.events.length : 0,
     cueCount: cues.length,
     firstCue: cues[0] || null,
   });
 
-  if (!cues.length) throw new Error('字幕内容为空');
+  if (!cues.length) {
+    subErr('无可解析字幕内容，原始响应头部:', raw.slice(0, 300));
+    throw new Error(`字幕内容为空（返回 ${raw.length} 字节，可能被风控拦截）`);
+  }
 
   const fmt = format === 'lrc' ? 'lrc' : 'srt';
   const text = fmt === 'lrc' ? cuesToLrc(cues) : cuesToSrt(cues);
