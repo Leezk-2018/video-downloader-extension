@@ -37,6 +37,12 @@ function triggerDownload(url, filename) {
   });
 }
 
+// ── 字幕调试日志 ──────────────────────────────────────────────────
+// 便于用户把 Service Worker 控制台输出整段复制回来排查
+const SUB_TAG = '[PureDown/Sub]';
+const subLog = (...args) => console.log(SUB_TAG, ...args);
+const subErr = (...args) => console.error(SUB_TAG, ...args);
+
 function updateTask(data) {
   currentTask = { ...currentTask, ...data };
   chrome.runtime.sendMessage({ type: 'STATUS_UPDATE', task: currentTask }).catch(() => {});
@@ -53,14 +59,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     handleYouTubeDownload(message.videoId, message.formatCode);
     sendResponse({ ok: true });
   } else if (message.type === 'EXEC_YT_SUBTITLES') {
-    handleYouTubeSubtitleList(sender.tab.id)
+    subLog('收到 EXEC_YT_SUBTITLES, tabId =', sender.tab?.id, 'url =', sender.tab?.url || sender.url || '');
+    handleYouTubeSubtitleList(sender.tab?.id)
       .then(data => sendResponse({ ok: true, data }))
-      .catch(err => sendResponse({ ok: false, error: err.message }));
+      .catch(err => { subErr('取字幕轨失败:', err && err.message); sendResponse({ ok: false, error: err.message }); });
     return true;
   } else if (message.type === 'EXEC_YT_SUBTITLE_TEXT') {
     handleYouTubeSubtitleText(message)
       .then(data => sendResponse({ ok: true, data }))
-      .catch(err => sendResponse({ ok: false, error: err.message }));
+      .catch(err => { subErr('导出字幕失败:', err && err.message); sendResponse({ ok: false, error: err.message }); });
     return true;
   } else if (message.type === 'START_XHS_DOWNLOAD') {
     handleXhsDownload(message.urls, message.type_label);
@@ -259,45 +266,80 @@ async function handleYouTubeDownload(videoId, formatCode) {
 
 // ── YouTube 字幕 ─────────────────────────────────────────────────
 // 注意：视频走 loader.to 第三方解析，拿不到字幕，字幕必须从页面播放器响应取
+// ⚠️ 本函数会被序列化注入 MAIN world，只能引用自身作用域，日志需写字面量
 function extractYouTubeCaptions() {
+  const tag = '[PureDown/Sub][MAIN]';
   try {
     let pr = null;
+    let usedPlayer = 'none';
     // Shorts 用的是 #shorts-player，普通视频是 #movie_player
-    const players = [
-      document.getElementById('movie_player'),
-      document.querySelector('#shorts-player'),
-      document.querySelector('ytd-reel-video-renderer[is-active] #shorts-player'),
+    const candidates = [
+      ['#movie_player', document.getElementById('movie_player')],
+      ['#shorts-player', document.querySelector('#shorts-player')],
+      ['reel #shorts-player', document.querySelector('ytd-reel-video-renderer[is-active] #shorts-player')],
     ];
-    for (const player of players) {
+    for (const [name, player] of candidates) {
       if (!player || typeof player.getPlayerResponse !== 'function') continue;
       try {
         pr = player.getPlayerResponse();
-      } catch (e) {}
-      if (pr) break;
+      } catch (e) {
+        console.warn(tag, `getPlayerResponse 抛错 @${name}:`, e && e.message);
+      }
+      if (pr) { usedPlayer = name; break; }
     }
-    if (!pr) pr = window.ytInitialPlayerResponse;
+    if (!pr) {
+      pr = window.ytInitialPlayerResponse;
+      usedPlayer = pr ? 'ytInitialPlayerResponse' : 'none';
+    }
 
     const tracks = pr?.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
-    return tracks
+    console.log(tag, '取轨诊断:', {
+      player: usedPlayer,
+      hasPlayerResponse: !!pr,
+      hasCaptions: !!pr?.captions,
+      videoId: pr?.videoDetails?.videoId || '',
+      playability: pr?.playabilityStatus?.status || '',
+      playabilityReason: pr?.playabilityStatus?.reason || '',
+      trackCount: tracks.length,
+    });
+
+    const result = tracks
       .filter(t => t && t.baseUrl)
       .map(t => ({
         lang: t.languageCode || '',
         label: t.name?.simpleText || (t.name?.runs || []).map(r => r.text).join('') || t.languageCode || '未知',
-        url: t.baseUrl,
+        // 部分页面返回的 baseUrl 里是转义过的 \u0026，会导致 URL 解析失败
+        url: String(t.baseUrl).replace(/\\u0026/g, '&'),
         asr: t.kind === 'asr',
       }));
+
+    console.log(tag, '字幕轨:', result.map(t => ({ lang: t.lang, label: t.label, asr: t.asr, urlLen: t.url.length })));
+    return result;
   } catch (e) {
+    console.error(tag, '提取字幕轨失败:', e && e.message, e && e.stack);
     return [];
   }
 }
 
 async function handleYouTubeSubtitleList(tabId) {
-  const [res] = await chrome.scripting.executeScript({
-    target: { tabId },
-    func: extractYouTubeCaptions,
-    world: 'MAIN',
-  });
-  return { subtitles: res?.result || [] };
+  subLog('开始取字幕轨, tabId =', tabId);
+  try {
+    const [res] = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: extractYouTubeCaptions,
+      world: 'MAIN',
+    });
+    const subtitles = res?.result || [];
+    subLog('executeScript 完成:', {
+      frameId: res?.frameId,
+      count: subtitles.length,
+      first: subtitles[0] ? { lang: subtitles[0].lang, label: subtitles[0].label, asr: subtitles[0].asr } : null,
+    });
+    return { subtitles };
+  } catch (e) {
+    subErr('executeScript 失败:', e && e.message, '（常见原因：页面未刷新、标签页不可注入、非 youtube.com 页面）');
+    throw new Error(`读取字幕轨失败：${e && e.message}`);
+  }
 }
 
 // timedtext 的 json3 结构：events[].tStartMs / dDurationMs / segs[].utf8
@@ -328,29 +370,48 @@ function ytJsonToCues(data) {
 }
 
 async function handleYouTubeSubtitleText({ url, lang, format, title }) {
+  subLog('开始导出字幕:', { lang, format, title, urlLen: String(url || '').length });
   if (!url) throw new Error('缺少字幕地址');
 
   const target = new URL(url);
   target.searchParams.set('fmt', 'json3');
+  const finalUrl = target.toString();
+  subLog('请求 timedtext:', finalUrl.slice(0, 300));
 
-  const resp = await fetch(target.toString());
+  const resp = await fetch(finalUrl);
+  const raw = await resp.text();
+  subLog('timedtext 响应:', {
+    status: resp.status,
+    ok: resp.ok,
+    contentType: resp.headers.get('content-type'),
+    length: raw.length,
+    head: raw.slice(0, 200),
+  });
+
   if (!resp.ok) throw new Error(`字幕文件获取失败 (${resp.status})`);
 
-  const raw = await resp.text();
   let data;
   try {
     data = JSON.parse(raw);
   } catch (e) {
+    subErr('JSON 解析失败，响应不是 json3。原文头部:', raw.slice(0, 300));
     throw new Error('字幕格式解析失败');
   }
 
   const cues = ytJsonToCues(data);
+  subLog('json3 解析结果:', {
+    eventCount: Array.isArray(data?.events) ? data.events.length : 0,
+    cueCount: cues.length,
+    firstCue: cues[0] || null,
+  });
+
   if (!cues.length) throw new Error('字幕内容为空');
 
   const fmt = format === 'lrc' ? 'lrc' : 'srt';
   const text = fmt === 'lrc' ? cuesToLrc(cues) : cuesToSrt(cues);
   const base = safeFileName(`${title || 'youtube'}_${lang || ''}`) || 'youtube_subtitle';
 
+  subLog('导出完成:', { filename: `${base}.${fmt}`, count: cues.length, textLen: text.length });
   return { text, filename: `${base}.${fmt}`, count: cues.length };
 }
 
