@@ -37,41 +37,6 @@ function triggerDownload(url, filename) {
   });
 }
 
-// ── 字幕调试日志 ──────────────────────────────────────────────────
-// 同时输出到 SW 控制台和页面控制台（转发给 content script），
-// 这样用户复制一段日志就能看全前后端
-const SUB_TAG = '[PureDown/Sub]';
-let subLogTabId = null;
-let subDebugBuffer = [];
-
-function safeStringify(value) {
-  try {
-    return typeof value === 'string' ? value : JSON.stringify(value);
-  } catch (e) {
-    return String(value);
-  }
-}
-
-function subPush(level, args) {
-  try {
-    subDebugBuffer.push(`${level === 'error' ? 'ERR' : 'LOG'} ${args.map(safeStringify).join(' ')}`);
-    if (subDebugBuffer.length > 300) subDebugBuffer.shift();
-  } catch (e) {}
-}
-
-function subForward(level, args) {
-  if (!subLogTabId) return;
-  try {
-    chrome.tabs.sendMessage(subLogTabId, {
-      type: 'SUB_LOG',
-      level,
-      text: args.map(safeStringify).join(' '),
-    }).catch(() => {});
-  } catch (e) {}
-}
-
-const subLog = (...args) => { console.log(SUB_TAG, ...args); subPush('log', args); subForward('log', args); };
-const subErr = (...args) => { console.error(SUB_TAG, ...args); subPush('error', args); subForward('error', args); };
 
 function updateTask(data) {
   currentTask = { ...currentTask, ...data };
@@ -89,19 +54,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     handleYouTubeDownload(message.videoId, message.formatCode);
     sendResponse({ ok: true });
   } else if (message.type === 'EXEC_YT_SUBTITLES') {
-    subLogTabId = sender.tab?.id || null;
-    subLog('收到 EXEC_YT_SUBTITLES, tabId =', sender.tab?.id, 'url =', sender.tab?.url || sender.url || '');
     handleYouTubeSubtitleList(sender.tab?.id)
       .then(data => sendResponse({ ok: true, data }))
-      .catch(err => { subErr('取字幕轨失败:', err && err.message); sendResponse({ ok: false, error: err.message }); });
+      .catch(err => {sendResponse({ ok: false, error: err.message }); });
     return true;
   } else if (message.type === 'EXEC_YT_SUBTITLE_TEXT') {
-    subLogTabId = sender.tab?.id || null;
     handleYouTubeSubtitleText({ ...message, tabId: sender.tab?.id })
       .then(data => sendResponse({ ok: true, data }))
       .catch(err => {
-        subErr('导出字幕失败:', err && err.message);
-        sendResponse({ ok: false, error: err.message, debug: subDebugBuffer.slice() });
+        sendResponse({ ok: false, error: err.message });
       });
     return true;
   } else if (message.type === 'START_XHS_DOWNLOAD') {
@@ -303,40 +264,24 @@ async function handleYouTubeDownload(videoId, formatCode) {
 // 注意：视频走 loader.to 第三方解析，拿不到字幕，字幕必须从页面播放器响应取
 // ⚠️ 本函数会被序列化注入 MAIN world，只能引用自身作用域，日志需写字面量
 function extractYouTubeCaptions() {
-  const tag = '[PureDown/Sub][MAIN]';
   try {
     let pr = null;
-    let usedPlayer = 'none';
     // Shorts 用的是 #shorts-player，普通视频是 #movie_player
     const candidates = [
-      ['#movie_player', document.getElementById('movie_player')],
-      ['#shorts-player', document.querySelector('#shorts-player')],
-      ['reel #shorts-player', document.querySelector('ytd-reel-video-renderer[is-active] #shorts-player')],
+      document.getElementById('movie_player'),
+      document.querySelector('#shorts-player'),
+      document.querySelector('ytd-reel-video-renderer[is-active] #shorts-player'),
     ];
-    for (const [name, player] of candidates) {
+    for (const player of candidates) {
       if (!player || typeof player.getPlayerResponse !== 'function') continue;
       try {
         pr = player.getPlayerResponse();
-      } catch (e) {
-        console.warn(tag, `getPlayerResponse 抛错 @${name}:`, e && e.message);
-      }
-      if (pr) { usedPlayer = name; break; }
+      } catch (e) {}
+      if (pr) break;
     }
-    if (!pr) {
-      pr = window.ytInitialPlayerResponse;
-      usedPlayer = pr ? 'ytInitialPlayerResponse' : 'none';
-    }
+    if (!pr) pr = window.ytInitialPlayerResponse;
 
     const tracks = pr?.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
-    console.log(tag, '取轨诊断:', {
-      player: usedPlayer,
-      hasPlayerResponse: !!pr,
-      hasCaptions: !!pr?.captions,
-      videoId: pr?.videoDetails?.videoId || '',
-      playability: pr?.playabilityStatus?.status || '',
-      playabilityReason: pr?.playabilityStatus?.reason || '',
-      trackCount: tracks.length,
-    });
 
     const result = tracks
       .filter(t => t && t.baseUrl)
@@ -348,16 +293,13 @@ function extractYouTubeCaptions() {
         asr: t.kind === 'asr',
       }));
 
-    console.log(tag, '字幕轨:', result.map(t => ({ lang: t.lang, label: t.label, asr: t.asr, urlLen: t.url.length })));
     return result;
   } catch (e) {
-    console.error(tag, '提取字幕轨失败:', e && e.message, e && e.stack);
     return [];
   }
 }
 
 async function handleYouTubeSubtitleList(tabId) {
-  subLog('开始取字幕轨, tabId =', tabId);
   try {
     const [res] = await chrome.scripting.executeScript({
       target: { tabId },
@@ -365,14 +307,8 @@ async function handleYouTubeSubtitleList(tabId) {
       world: 'MAIN',
     });
     const subtitles = res?.result || [];
-    subLog('executeScript 完成:', {
-      frameId: res?.frameId,
-      count: subtitles.length,
-      first: subtitles[0] ? { lang: subtitles[0].lang, label: subtitles[0].label, asr: subtitles[0].asr } : null,
-    });
     return { subtitles };
   } catch (e) {
-    subErr('executeScript 失败:', e && e.message, '（常见原因：页面未刷新、标签页不可注入、非 youtube.com 页面）');
     throw new Error(`读取字幕轨失败：${e && e.message}`);
   }
 }
@@ -476,7 +412,6 @@ async function fetchTimedtextInPage(url) {
 // 从 resource timing 里把它捞出来复用（必要时点一下 CC 按钮触发一次请求）
 // ⚠️ 会被序列化注入 MAIN world，只能引用自身作用域
 async function captureCaptionPot() {
-  const tag = '[PureDown/Sub][MAIN/pot]';
 
   const pick = () => {
     let entries = [];
@@ -498,7 +433,6 @@ async function captureCaptionPot() {
 
   const hit = pick();
   if (hit) {
-    console.log(tag, '已从资源记录取到 pot:', { len: hit.pot.length, lang: hit.from });
     return { ...hit, source: 'perf' };
   }
 
@@ -512,26 +446,21 @@ async function captureCaptionPot() {
       btn.click();
       restore = () => { try { btn.click(); } catch (e) {} };
     }
-    console.log(tag, '点击 CC 触发字幕请求, wasOff =', wasOff);
   } else {
     const player = [document.getElementById('movie_player'), document.getElementById('shorts-player')]
       .find(p => p && typeof p.setOption === 'function');
     if (!player) {
-      console.log(tag, '既无 CC 按钮也无播放器 API，无法触发');
       return { error: 'no-trigger' };
     }
     try {
       const list = typeof player.getOption === 'function' ? player.getOption('captions', 'tracklist') : null;
       const track = Array.isArray(list) && list.length ? list[0] : null;
       if (!track) {
-        console.log(tag, '播放器未提供字幕轨列表');
         return { error: 'no-track' };
       }
       player.setOption('captions', 'track', track);
       restore = () => { try { player.setOption('captions', 'track', {}); } catch (e) {} };
-      console.log(tag, '通过播放器 API 开启字幕轨:', track.languageCode || track.vssId || '');
     } catch (e) {
-      console.log(tag, '播放器 API 开启字幕失败:', e && e.message);
       return { error: 'player-api-failed:' + (e && e.message) };
     }
   }
@@ -546,7 +475,6 @@ async function captureCaptionPot() {
   }
 
   if (restore) restore();
-  console.log(tag, '轮询结束仍未取到 pot');
   return { error: 'no-pot' };
 }
 
@@ -588,7 +516,6 @@ function parseAny(raw) {
 // 缓存没有时，可选地让播放器自己请求一次，我们只读取结果，不自己发请求
 // ⚠️ 会被序列化注入 MAIN world，只能引用自身作用域
 async function grabCapturedCaption(options) {
-  const tag = '[PureDown/Sub][MAIN/grab]';
   const opts = options || {};
   const langCode = opts.langCode || '';
   const wantAsr = !!opts.asr;
@@ -619,7 +546,6 @@ async function grabCapturedCaption(options) {
 
   const hit = match();
   if (hit) {
-    console.log(tag, '缓存命中:', { length: hit.text.length, total: readCache().length });
     return { text: hit.text, url: hit.url, source: 'cache' };
   }
 
@@ -628,7 +554,6 @@ async function grabCapturedCaption(options) {
   const player = [document.getElementById('movie_player'), document.getElementById('shorts-player')]
     .find(p => p && typeof p.setOption === 'function');
   if (!player) {
-    console.log(tag, '未找到播放器，无法触发');
     return { error: 'no-player' };
   }
 
@@ -643,7 +568,6 @@ async function grabCapturedCaption(options) {
       || list[0];
 
     player.setOption('captions', 'track', picked);
-    console.log(tag, '已切换字幕轨触发请求:', { lang: picked.languageCode, kind: picked.kind || '', total: list.length });
   } catch (e) {
     return { error: 'select-failed:' + (e && e.message) };
   }
@@ -659,90 +583,26 @@ async function grabCapturedCaption(options) {
   try { player.setOption('captions', 'track', prevTrack || {}); } catch (e) {}
 
   if (!found) {
-    console.log(tag, '等待超时，仍未捕获到字幕响应');
     return { error: 'timeout' };
   }
-  console.log(tag, '触发后捕获成功:', { length: found.text.length });
   return { text: found.text, url: found.url, source: 'triggered' };
 }
 
-// 一次性把字幕相关的页面状态打出来，便于定位问题
-// ⚠️ 会被序列化注入 MAIN world，只能引用自身作用域
-function probeCaptionState() {
-  const out = { cache: [], tracklist: [], currentTrack: null, resources: [] };
-
-  try {
-    const cache = Array.isArray(window.__puredownCaptions) ? window.__puredownCaptions : [];
-    out.cache = cache.map(c => ({ url: String(c.url).slice(0, 160), len: c.text ? c.text.length : 0 }));
-  } catch (e) {
-    out.cacheError = String(e && e.message);
-  }
-
-  try {
-    const player = [document.getElementById('movie_player'), document.getElementById('shorts-player')]
-      .find(p => p && typeof p.getOption === 'function');
-    if (player) {
-      const list = player.getOption('captions', 'tracklist');
-      out.tracklist = (Array.isArray(list) ? list : []).map(t => ({
-        lang: t.languageCode || '',
-        kind: t.kind || '',
-        vssId: t.vssId || '',
-      }));
-      const cur = player.getOption('captions', 'track');
-      out.currentTrack = cur ? { lang: cur.languageCode || '', kind: cur.kind || '' } : null;
-    } else {
-      out.player = 'none';
-    }
-  } catch (e) {
-    out.playerError = String(e && e.message);
-  }
-
-  try {
-    out.resources = performance.getEntriesByType('resource')
-      .filter(e => /timedtext|caption|transcript|subtitle/i.test(e.name || ''))
-      .slice(-10)
-      .map(e => ({ url: String(e.name).slice(0, 200), size: e.transferSize || 0 }));
-  } catch (e) {
-    out.resError = String(e && e.message);
-  }
-
-  return out;
-}
 
 async function handleYouTubeSubtitleText({ url, lang, langCode, asr, format, title, tabId }) {
-  subDebugBuffer = [];
-  subLog('开始导出字幕:', { lang, langCode, asr, format, title, tabId, urlLen: String(url || '').length });
   if (!url) throw new Error('缺少字幕地址');
-
-  if (tabId) {
-    try {
-      const [probe] = await chrome.scripting.executeScript({
-        target: { tabId },
-        func: probeCaptionState,
-        world: 'MAIN',
-      });
-      subLog('字幕状态探针:', probe?.result);
-    } catch (e) {
-      subErr('状态探针失败:', e && e.message);
-    }
-  }
 
   const target = new URL(url);
   target.searchParams.set('fmt', 'json3');
   const finalUrl = target.toString();
 
-  let raw = '';
-  let source = 'none';
   let parsed = { data: null, cues: [], mode: 'unknown' };
   let potNote = '未尝试';
 
-  const take = (text, label) => {
+  const take = (text) => {
     const p = parseAny(text);
-    subLog(`解析[${label}]:`, { mode: p.mode, cueCount: p.cues.length, length: (text || '').length });
     if (!p.cues.length) return false;
-    raw = text;
     parsed = p;
-    source = label;
     return true;
   };
 
@@ -756,11 +616,8 @@ async function handleYouTubeSubtitleText({ url, lang, langCode, asr, format, tit
         world: 'MAIN',
       });
       const c = cap?.result;
-      subLog('读取捕获缓存:', c ? { source: c.source, error: c.error, length: c.text ? c.text.length : 0 } : null);
-      if (c?.text) take(c.text, 'captured');
-    } catch (e) {
-      subErr('读取捕获缓存失败:', e && e.message);
-    }
+      if (c?.text) take(c.text);
+    } catch (e) {}
   }
 
   // ② 缓存里没有：让播放器自己请求一次，我们只取结果
@@ -773,29 +630,21 @@ async function handleYouTubeSubtitleText({ url, lang, langCode, asr, format, tit
         world: 'MAIN',
       });
       const c = cap?.result;
-      subLog('触发播放器请求后捕获:', c ? { source: c.source, error: c.error, length: c.text ? c.text.length : 0 } : null);
-      if (c?.text) take(c.text, `captured-${c.source || 'triggered'}`);
-    } catch (e) {
-      subErr('触发捕获失败:', e && e.message);
-    }
+      if (c?.text) take(c.text);
+    } catch (e) {}
   }
 
   // ③ 兜底：自己请求（SW → 页面上下文 → 复用 pot）
   if (!parsed.cues.length) {
-    subLog('捕获失败，退回自行请求');
     try {
       const resp = await fetch(finalUrl, { credentials: 'include' });
       const text = await resp.text();
-      subLog('SW 响应:', { status: resp.status, ok: resp.ok, length: text.length, head: text.slice(0, 160) });
-      if (text) take(text, 'service-worker');
-    } catch (e) {
-      subErr('SW 请求异常:', e && e.message);
-    }
+      if (text) take(text);
+    } catch (e) {}
   }
 
   if (!parsed.cues.length && tabId) {
     for (const attempt of [{ url: finalUrl, label: 'page-json3' }, { url, label: 'page-original' }]) {
-      subLog('页面上下文重试:', attempt.label);
       try {
         const [res] = await chrome.scripting.executeScript({
           target: { tabId },
@@ -804,21 +653,12 @@ async function handleYouTubeSubtitleText({ url, lang, langCode, asr, format, tit
           world: 'MAIN',
         });
         const r = res?.result;
-        subLog('页面上下文响应:', {
-          label: attempt.label,
-          status: r?.status,
-          length: r?.text ? r.text.length : 0,
-          head: (r?.text || '').slice(0, 160),
-        });
-        if (r?.text && take(r.text, attempt.label)) break;
-      } catch (e) {
-        subErr('页面上下文重试失败:', e && e.message);
-      }
+        if (r?.text && take(r.text)) break;
+      } catch (e) {}
     }
   }
 
   if (!parsed.cues.length && tabId) {
-    subLog('尝试复用播放器自身的 pot 令牌');
     try {
       const [potRes] = await chrome.scripting.executeScript({
         target: { tabId },
@@ -826,7 +666,6 @@ async function handleYouTubeSubtitleText({ url, lang, langCode, asr, format, tit
         world: 'MAIN',
       });
       const info = potRes?.result;
-      subLog('pot 获取结果:', info ? { source: info.source, error: info.error, potLen: (info.pot || '').length } : null);
       potNote = info?.pot ? `pot 已获取(${info.source})` : `pot 获取失败(${info?.error || 'unknown'})`;
 
       if (info?.pot) {
@@ -842,12 +681,9 @@ async function handleYouTubeSubtitleText({ url, lang, langCode, asr, format, tit
           world: 'MAIN',
         });
         const r = res?.result;
-        subLog('带 pot 的字幕响应:', { status: r?.status, length: r?.text ? r.text.length : 0 });
-        if (r?.text) take(r.text, 'page-pot');
+        if (r?.text) take(r.text);
       }
-    } catch (e) {
-      subErr('pot 方案失败:', e && e.message);
-    }
+    } catch (e) {}
   }
 
   // ④ 最后一次读缓存：触发的字幕响应可能在上面几步执行期间才到达
@@ -860,22 +696,11 @@ async function handleYouTubeSubtitleText({ url, lang, langCode, asr, format, tit
         world: 'MAIN',
       });
       const c = cap?.result;
-      subLog('最后一次读取缓存:', c ? { source: c.source, error: c.error, length: c.text ? c.text.length : 0 } : null);
-      if (c?.text) take(c.text, 'captured-late');
-    } catch (e) {
-      subErr('最后一次读取缓存失败:', e && e.message);
-    }
+      if (c?.text) take(c.text);
+    } catch (e) {}
   }
 
-  subLog('解析结果:', {
-    source,
-    mode: parsed.mode,
-    cueCount: parsed.cues.length,
-    firstCue: parsed.cues[0] || null,
-  });
-
   if (!parsed.cues.length) {
-    subErr('无可解析字幕内容，原始响应头部:', raw.slice(0, 300));
     throw new Error(`未获取到字幕内容（捕获与自行请求均失败；${potNote}）`);
   }
 
@@ -884,8 +709,7 @@ async function handleYouTubeSubtitleText({ url, lang, langCode, asr, format, tit
   const text = fmt === 'lrc' ? cuesToLrc(cues) : cuesToSrt(cues);
   const base = safeFileName(`${title || 'youtube'}_${lang || ''}`) || 'youtube_subtitle';
 
-  subLog('导出完成:', { filename: `${base}.${fmt}`, count: cues.length, textLen: text.length, source });
-  return { text, filename: `${base}.${fmt}`, count: cues.length, debug: subDebugBuffer.slice() };
+  return { text, filename: `${base}.${fmt}`, count: cues.length };
 }
 
 // ── 小红书下载核心逻辑 ─────────────────────────────────────────────

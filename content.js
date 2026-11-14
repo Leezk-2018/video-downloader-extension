@@ -9,9 +9,6 @@
   let panelVisible = false;
   let shadowRoot   = null;
   let floatBtn     = null;
-
-  // 字幕链路调试日志前缀，便于整段复制排查
-  const SUB_TAG = '[PureDown/Sub]';
   
   let selectedQuality = '1080';
   let selectedFormat  = 'mp4';
@@ -63,9 +60,6 @@
         checkAndRenderFloatBtn();
       } else if (msg.type === 'STATUS_UPDATE') {
         if (panelVisible) syncTaskUI(msg.task);
-      } else if (msg.type === 'SUB_LOG') {
-        // 后台日志转发到页面控制台，方便一次性复制排查
-        (msg.level === 'error' ? console.error : console.log)('[PureDown/BG]', msg.text);
       }
     });
 
@@ -317,10 +311,8 @@
   async function initYouTubeUI() {
     const id = window.location.href.match(/[?&]v=([a-zA-Z0-9_-]{11})|\/shorts\/([a-zA-Z0-9_-]{11})/)?.[1] || window.location.href.match(/[?&]v=([a-zA-Z0-9_-]{11})|\/shorts\/([a-zA-Z0-9_-]{11})/)?.[2];
     if (!id) {
-      console.warn(SUB_TAG, '[yt] 未能从 URL 解析出 videoId，跳过字幕加载:', window.location.href);
       return;
     }
-    console.log(SUB_TAG, '[yt] 初始化面板, videoId =', id);
     const img = shadowRoot.getElementById('yt-thumb');
     img.src = `https://img.youtube.com/vi/${id}/maxresdefault.jpg`;
     img.onerror = () => { img.src = `https://img.youtube.com/vi/${id}/hqdefault.jpg`; };
@@ -464,7 +456,6 @@
     if (!hint) return;
     hint.textContent = text;
     hint.classList.toggle('hint-neutral', tone === 'info');
-    console.log(SUB_TAG, `[${prefix}] 提示文案:`, text);
   }
 
   // 扩展重载后，旧页面里的 content script 会与后台断开
@@ -482,7 +473,6 @@
     const area = subEl(prefix, 'area');
     const listEl = subEl(prefix, 'langs');
     if (!state || !area || !listEl) {
-      console.warn(SUB_TAG, `[${prefix}] 字幕区块 DOM 缺失:`, { hasState: !!state, hasArea: !!area, hasList: !!listEl });
       return;
     }
 
@@ -498,9 +488,7 @@
     setSubHint(prefix, '正在读取字幕...');
 
     try {
-      console.log(SUB_TAG, `[${prefix}] 请求字幕轨, type =`, state.listMsg);
       const res = await chrome.runtime.sendMessage({ type: state.listMsg });
-      console.log(SUB_TAG, `[${prefix}] 字幕轨响应:`, res);
       if (!res?.ok) throw new Error(res?.error || '字幕读取失败');
 
       state.list = res.data?.subtitles || [];
@@ -517,7 +505,6 @@
           listEl.querySelectorAll('.sub-lang-btn').forEach(b => b.classList.remove('selected'));
           btn.classList.add('selected');
           state.selected = sub;
-          console.log(SUB_TAG, `[${prefix}] 选择字幕轨:`, { lang: sub.lang, label: sub.label, asr: sub.ai || sub.asr });
         };
         listEl.appendChild(btn);
       });
@@ -526,7 +513,6 @@
       area.style.display = 'block';
       setSubHint(prefix, `共 ${state.list.length} 条字幕轨，导出格式自带时间轴`);
     } catch (e) {
-      console.error(SUB_TAG, `[${prefix}] 读取字幕轨异常:`, e);
       setSubHint(prefix, `⚠️ ${friendlySubError(e)}`, 'warn');
     }
   }
@@ -535,14 +521,12 @@
     shadowRoot.querySelectorAll(`#${prefix}-sub-formats .format-btn`).forEach(b => b.classList.remove('selected'));
     btn.classList.add('selected');
     SUB_SECTIONS[prefix].format = btn.dataset.subformat;
-    console.log(SUB_TAG, `[${prefix}] 导出格式:`, btn.dataset.subformat);
   }
 
   async function startSubtitleDownload(prefix) {
     const state = SUB_SECTIONS[prefix];
     const btn = subEl(prefix, 'btn');
     if (!state || !btn) {
-      console.warn(SUB_TAG, `[${prefix}] 导出按钮缺失:`, { hasState: !!state, hasBtn: !!btn });
       return;
     }
     if (!state.selected) { setSubHint(prefix, '⚠️ 请先选择字幕语言', 'warn'); return; }
@@ -560,35 +544,14 @@
       format: state.format,
       title: cleanPageTitle(),
     };
-    console.log(SUB_TAG, `[${prefix}] 请求导出:`, {
-      type: payload.type,
-      lang: payload.lang,
-      format: payload.format,
-      title: payload.title,
-      urlHead: String(payload.url).slice(0, 160),
-      urlLen: String(payload.url).length,
-    });
 
     try {
       const res = await chrome.runtime.sendMessage(payload);
-      // 后台把整条链路的诊断信息随响应带回，直接打到页面控制台
-      if (Array.isArray(res?.debug) && res.debug.length) {
-        console.log(`[PureDown/BG] 诊断日志（${res.debug.length} 条）\n` + res.debug.join('\n'));
-      }
-      console.log(SUB_TAG, `[${prefix}] 导出响应:`, res && {
-        ok: res.ok,
-        error: res.error,
-        count: res.data?.count,
-        filename: res.data?.filename,
-        textLen: res.data?.text?.length,
-        textHead: res.data?.text?.slice(0, 120),
-      });
       if (!res?.ok) throw new Error(res?.error || '字幕导出失败');
 
       saveTextFile(res.data.text, res.data.filename);
       setSubHint(prefix, `✅ 已导出 ${res.data.count} 条字幕：${res.data.filename}`);
     } catch (e) {
-      console.error(SUB_TAG, `[${prefix}] 导出异常:`, e);
       setSubHint(prefix, `❌ ${friendlySubError(e)}`, 'warn');
     } finally {
       btn.disabled = false;

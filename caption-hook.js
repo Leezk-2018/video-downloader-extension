@@ -8,7 +8,6 @@
   if (window.__puredownCaptionHook) return;
   window.__puredownCaptionHook = true;
 
-  const TAG = '[PureDown/Sub][hook]';
   const MAX_CACHE = 12;
   const cache = [];
   window.__puredownCaptions = cache;
@@ -21,7 +20,6 @@
       if (cache.some(item => item.url === url)) return;
       cache.push({ url, text, at: Date.now() });
       while (cache.length > MAX_CACHE) cache.shift();
-      console.log(TAG, '已捕获字幕响应:', { length: text.length, head: text.slice(0, 80) });
     } catch (e) {}
   }
 
@@ -44,9 +42,7 @@
         return promise;
       };
     }
-  } catch (e) {
-    console.warn(TAG, 'fetch hook 安装失败:', e && e.message);
-  }
+  } catch (e) {}
 
   // ── XMLHttpRequest ─────────────────────────────────────────────
   try {
@@ -77,9 +73,5 @@
         return origSend.apply(this, arguments);
       };
     }
-  } catch (e) {
-    console.warn(TAG, 'XHR hook 安装失败:', e && e.message);
-  }
-
-  console.log(TAG, '字幕响应捕获已就绪');
+  } catch (e) {}
 })();
