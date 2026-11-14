@@ -467,12 +467,27 @@
     console.log(SUB_TAG, `[${prefix}] 提示文案:`, text);
   }
 
+  // 扩展重载后，旧页面里的 content script 会与后台断开
+  function isContextInvalid(err) {
+    return /Extension context invalidated|message port closed|Receiving end does not exist/i
+      .test(String((err && err.message) || err || ''));
+  }
+
+  function friendlySubError(err) {
+    return isContextInvalid(err) ? '扩展已更新，请刷新页面（F5）后重试' : err.message;
+  }
+
   async function loadSubtitles(prefix) {
     const state = SUB_SECTIONS[prefix];
     const area = subEl(prefix, 'area');
     const listEl = subEl(prefix, 'langs');
     if (!state || !area || !listEl) {
       console.warn(SUB_TAG, `[${prefix}] 字幕区块 DOM 缺失:`, { hasState: !!state, hasArea: !!area, hasList: !!listEl });
+      return;
+    }
+
+    if (!chrome.runtime?.id) {
+      setSubHint(prefix, '⚠️ 扩展已更新，请刷新页面（F5）后重试', 'warn');
       return;
     }
 
@@ -512,7 +527,7 @@
       setSubHint(prefix, `共 ${state.list.length} 条字幕轨，导出格式自带时间轴`);
     } catch (e) {
       console.error(SUB_TAG, `[${prefix}] 读取字幕轨异常:`, e);
-      setSubHint(prefix, `⚠️ ${e.message}`, 'warn');
+      setSubHint(prefix, `⚠️ ${friendlySubError(e)}`, 'warn');
     }
   }
 
@@ -574,7 +589,7 @@
       setSubHint(prefix, `✅ 已导出 ${res.data.count} 条字幕：${res.data.filename}`);
     } catch (e) {
       console.error(SUB_TAG, `[${prefix}] 导出异常:`, e);
-      setSubHint(prefix, `❌ ${e.message}`, 'warn');
+      setSubHint(prefix, `❌ ${friendlySubError(e)}`, 'warn');
     } finally {
       btn.disabled = false;
       btn.textContent = origin;
