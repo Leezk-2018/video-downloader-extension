@@ -18,12 +18,12 @@
     bili: {
       listMsg: 'EXEC_BILI_SUBTITLES', textMsg: 'EXEC_BILI_SUBTITLE_TEXT',
       emptyHint: '该视频暂无字幕（B 站字幕需登录后才可见）',
-      list: [], selected: null, format: 'srt',
+      list: [], selected: null, format: 'txt',
     },
     yt: {
       listMsg: 'EXEC_YT_SUBTITLES', textMsg: 'EXEC_YT_SUBTITLE_TEXT',
       emptyHint: '该视频没有字幕轨（UP 主未上传且未开启自动字幕）',
-      list: [], selected: null, format: 'srt',
+      list: [], selected: null, format: 'txt',
     },
   };
 
@@ -206,7 +206,8 @@
                   <label class="control-label" style="margin-top: 0;">视频字幕</label>
                   <div id="yt-sub-langs" class="sub-lang-list"></div>
                   <div class="segmented-control" id="yt-sub-formats" style="margin-top: 8px;">
-                    <button class="format-btn selected" data-subformat="srt">SRT（带时间轴）</button>
+                    <button class="format-btn selected" data-subformat="txt">文稿 30s</button>
+                    <button class="format-btn" data-subformat="srt">SRT</button>
                     <button class="format-btn" data-subformat="lrc">LRC</button>
                   </div>
                   <button id="yt-sub-btn" class="main-btn" style="margin-top: 8px; width: 100%; font-size: 11px; padding: 9px 0; background: #FF0000;">下载字幕</button>
@@ -242,7 +243,8 @@
                   <label class="control-label" style="margin-top: 0;">视频字幕</label>
                   <div id="bili-sub-langs" class="sub-lang-list"></div>
                   <div class="segmented-control" id="bili-sub-formats" style="margin-top: 8px;">
-                    <button class="format-btn selected" data-subformat="srt">SRT（带时间轴）</button>
+                    <button class="format-btn selected" data-subformat="txt">文稿 30s</button>
+                    <button class="format-btn" data-subformat="srt">SRT</button>
                     <button class="format-btn" data-subformat="lrc">LRC</button>
                   </div>
                   <button id="bili-sub-btn" class="main-btn" style="margin-top: 8px; width: 100%; font-size: 11px; padding: 9px 0; background: #00A1D6;">下载字幕</button>
@@ -511,7 +513,7 @@
 
       state.selected = state.list[0];
       area.style.display = 'block';
-      setSubHint(prefix, `共 ${state.list.length} 条字幕轨，导出格式自带时间轴`);
+      setSubHint(prefix, `共 ${state.list.length} 条字幕轨，文稿按 30 秒合并，SRT/LRC 保留逐句时间轴`);
     } catch (e) {
       setSubHint(prefix, `⚠️ ${friendlySubError(e)}`, 'warn');
     }

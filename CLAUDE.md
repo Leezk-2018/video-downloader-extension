@@ -50,7 +50,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - 解析同时兼容 json3 与 XML（srv1 `<text start dur>`、srv3 `<p t d>`），因为 `fmt` 不一定被接受。
 
 ### 字幕序列化（两平台共用）
-- 统一转成 `{ from, to, content }` 再序列化：B 站走 `biliBodyToCues()`，YouTube 走 `ytJsonToCues()`，最后由 `cuesToSrt()` / `cuesToLrc()` 输出。
+- 统一转成 `{ from, to, content }` 再序列化：B 站走 `biliBodyToCues()`，YouTube 走 `ytJsonToCues()`，最后由 `buildSubtitleFile()` 统一输出。
+- 三种输出格式：`srt`（逐句 `HH:MM:SS,mmm`）、`lrc`（`[mm:ss.xx]`）、`txt`（文稿，按 30 秒窗口合并成段，时间戳 `mm:ss`）。
+- 文稿分组用 `groupCuesByWindow(cues, 30)`，按 `floor(from/30)` 固定分桶，段标题取该段首句起点到末句终点；`joinCueText()` 会去掉中文之间的空格但保留英文词间空格。
 - `sanitizeCues()` 负责兜底：负数时间归零、`to <= from` 补足 0.5 秒、压平内嵌换行、丢弃空条目。
 
 ### Bilibili 字幕

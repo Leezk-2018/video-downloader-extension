@@ -704,12 +704,10 @@ async function handleYouTubeSubtitleText({ url, lang, langCode, asr, format, tit
     throw new Error(`未获取到字幕内容（捕获与自行请求均失败；${potNote}）`);
   }
 
-  const cues = parsed.cues;
-  const fmt = format === 'lrc' ? 'lrc' : 'srt';
-  const text = fmt === 'lrc' ? cuesToLrc(cues) : cuesToSrt(cues);
+  const file = buildSubtitleFile(parsed.cues, format);
   const base = safeFileName(`${title || 'youtube'}_${lang || ''}`) || 'youtube_subtitle';
 
-  return { text, filename: `${base}.${fmt}`, count: cues.length };
+  return { text: file.text, filename: `${base}.${file.ext}`, count: file.count };
 }
 
 // ── 小红书下载核心逻辑 ─────────────────────────────────────────────
@@ -954,6 +952,56 @@ function cuesToLrc(cues) {
   return '\uFEFF' + lines.join('\n') + '\n';
 }
 
+// mm:ss，用于文稿格式
+function fmtClock(sec) {
+  const total = Math.max(0, Math.round(Number(sec) || 0));
+  return `${pad2(Math.floor(total / 60))}:${pad2(total % 60)}`;
+}
+
+// 按固定窗口（默认 30 秒）把逐句字幕合并成段落
+function groupCuesByWindow(cues, windowSec = 30) {
+  const groups = [];
+  let current = null;
+
+  for (const cue of sanitizeCues(cues)) {
+    const bucket = Math.floor(cue.from / windowSec);
+    if (!current || current.bucket !== bucket) {
+      current = { bucket, from: cue.from, to: cue.to, parts: [] };
+      groups.push(current);
+    }
+    current.to = Math.max(current.to, cue.to);
+    current.parts.push(cue.content);
+  }
+  return groups;
+}
+
+// 中文之间不留空格，英文按词保留
+function joinCueText(parts) {
+  const CJK = '\\u4e00-\\u9fff\\u3000-\\u303f\\uff00-\\uffef';
+  const re = new RegExp(`([${CJK}])\\s+(?=[${CJK}])`, 'g');
+  return parts.join(' ').replace(re, '$1').replace(/\s{2,}/g, ' ').trim();
+}
+
+function cuesToTranscript(cues, windowSec = 30) {
+  const blocks = groupCuesByWindow(cues, windowSec)
+    .map(g => `[${fmtClock(g.from)} - ${fmtClock(g.to)}]\n${joinCueText(g.parts)}`);
+  return '\uFEFF' + blocks.join('\n\n') + '\n';
+}
+
+// 统一出口：srt / lrc / txt（文稿，30 秒合并）
+function buildSubtitleFile(cues, format) {
+  if (format === 'txt') {
+    const groups = groupCuesByWindow(cues, 30);
+    return { text: cuesToTranscript(cues, 30), ext: 'txt', count: groups.length };
+  }
+  const fmt = format === 'lrc' ? 'lrc' : 'srt';
+  return {
+    text: fmt === 'lrc' ? cuesToLrc(cues) : cuesToSrt(cues),
+    ext: fmt,
+    count: sanitizeCues(cues).length,
+  };
+}
+
 function biliBodyToCues(body) {
   return (Array.isArray(body) ? body : []).map(item => ({
     from: Number(item?.from) || 0,
@@ -979,12 +1027,11 @@ async function handleBiliSubtitleText({ url, lang, format, title }) {
   const body = Array.isArray(data?.body) ? data.body : [];
   if (!body.length) throw new Error('字幕内容为空');
 
-  const fmt = format === 'lrc' ? 'lrc' : 'srt';
   const cues = biliBodyToCues(body);
-  const text = fmt === 'lrc' ? cuesToLrc(cues) : cuesToSrt(cues);
+  const file = buildSubtitleFile(cues, format);
   const base = safeFileName(`${title || 'bilibili'}_${lang || ''}`) || 'bilibili_subtitle';
 
-  return { text, filename: `${base}.${fmt}`, count: body.length };
+  return { text: file.text, filename: `${base}.${file.ext}`, count: file.count };
 }
 
 // ── Douyin 下载核心逻辑 ──────────────────────────────────────────
