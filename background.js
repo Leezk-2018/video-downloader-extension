@@ -979,12 +979,28 @@ function groupCuesByWindow(cues, windowSec = 30) {
 function joinCueText(parts) {
   const CJK = '\\u4e00-\\u9fff\\u3000-\\u303f\\uff00-\\uffef';
   const re = new RegExp(`([${CJK}])\\s+(?=[${CJK}])`, 'g');
-  return parts.join(' ').replace(re, '$1').replace(/\s{2,}/g, ' ').trim();
+  return parts.join(' ')
+    .replace(re, '$1')
+    .replace(/([，。！？；：、])\s+/g, '$1')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+// 逐句补标点：中文用，/。，英文用 ,/.，已有标点则跳过
+function withPunctuation(text, isLast) {
+  const t = String(text || '').trim();
+  if (!t) return t;
+  if (/[。！？；，、：…\.!\?;,]$/.test(t)) return t;
+  const hasCJK = /[\u4e00-\u9fff]/.test(t);
+  if (hasCJK) return t + (isLast ? '。' : '，');
+  return t + (isLast ? '.' : ',');
 }
 
 function cuesToTranscript(cues, windowSec = 30) {
-  const blocks = groupCuesByWindow(cues, windowSec)
-    .map(g => `[${fmtClock(g.from)} - ${fmtClock(g.to)}]\n${joinCueText(g.parts)}`);
+  const blocks = groupCuesByWindow(cues, windowSec).map(g => {
+    const parts = g.parts.map((text, i) => withPunctuation(text, i === g.parts.length - 1));
+    return `${fmtClock(g.from)}\n${joinCueText(parts)}`;
+  });
   return '\uFEFF' + blocks.join('\n\n') + '\n';
 }
 
